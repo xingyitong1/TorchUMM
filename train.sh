@@ -1,0 +1,1 @@
+PYTHONPATH=src python -m umm.cli.main train --config configs/posttrain/bagel_sft.yaml

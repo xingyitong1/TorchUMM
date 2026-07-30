@@ -1,0 +1,13 @@
+inference:
+  backbone: scale_rae
+  backbone_cfg:
+    scale_rae_root: /wangx1211/xyt/Scale-RAE
+    model_path: nyu-visionx/Scale-RAE-Qwen1.5B_DiT2.4B
+    seed: 42
+  request:
+    task: understanding
+    images:
+      - /path/to/image.jpg
+    prompt: "Describe this image."
+    params:
+      max_new_tokens: 512

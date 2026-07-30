@@ -1,0 +1,27 @@
+eval:
+  benchmark: geneval
+
+geneval:
+  geneval_root: ${UMM_CODEBASE}/model/geneval
+  metadata_path: ${UMM_CODEBASE}/model/geneval/prompts/evaluation_metadata.jsonl
+  out_dir: output/geneval/scale_rae
+  images_per_prompt: 4
+  max_samples: 0
+  resume: true
+  score_output_path: output/geneval/scale_rae/summary.json
+  mode: generate
+  detection_eval:
+    enabled: true
+    model_path: ${UMM_MODEL_CACHE}/evaluator
+
+inference:
+  backbone: scale_rae
+  backbone_cfg:
+    scale_rae_root: /wangx1211/xyt/Scale-RAE
+    model_path: nyu-visionx/Scale-RAE-Qwen1.5B_DiT2.4B
+    decoder_repo: nyu-visionx/siglip2_decoder
+  request:
+    params:
+      guidance_level: 1.0
+      max_new_tokens: 1024
+      seed: 42

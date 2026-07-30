@@ -1,0 +1,88 @@
+# Operating system and editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# AI coding
+.codex/
+.claude/
+
+# Python bytecode, build products, and packaging metadata
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+build/
+dist/
+*.egg-info/
+.eggs/
+*.egg
+pip-wheel-metadata/
+
+# Python environments and tool caches
+.venv/
+venv/
+env/
+ENV/
+.python-version
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.pyre/
+.hypothesis/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+.ipynb_checkpoints/
+.github/
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+
+# Logs and temporary runtime state
+*.log
+logs/
+tmp/
+temp/
+.cache/
+.hfd/
+hfd.sh
+.codegraph/
+
+# Training and experiment tracking artifacts
+wandb/
+mlruns/
+lightning_logs/
+tensorboard/
+tb_logs/
+runs/
+checkpoints/
+checkpoint/
+ckpt/
+
+# Generated inference, training, and evaluation outputs
+output/
+outputs/
+results/
+predictions/
+csv_results/
+example_outputs/
+
+# Downloaded or generated model weights
+*.ckpt
+*.pt
+*.pth
+*.safetensors
+*.onnx
+pytorch_model*.bin
+adapter_model*.bin
+optimizer*.bin

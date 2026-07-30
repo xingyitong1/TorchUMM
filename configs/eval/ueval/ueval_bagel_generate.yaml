@@ -1,0 +1,26 @@
+eval:
+  benchmark: ueval
+
+inference:
+  backbone: bagel
+  backbone_cfg:
+    model_path: ${UMM_MODEL_CACHE}/bagel/BAGEL-7B-MoT
+    bagel_root: ${UMM_CODEBASE}/model/Bagel
+    max_mem_per_gpu: "80GiB"
+    offload_folder: ./tmp/offload
+    seed: 42
+    generation_cfg:
+      cfg_text_scale: 4.0
+      cfg_img_scale: 1.0
+      num_timesteps: 50
+    understanding_cfg:
+      max_think_token_n: 1000
+      do_sample: false
+ueval:
+  mode: generate
+  hf_dataset: zlab-princeton/UEval
+  local_cache: ${UMM_DATASETS}/ueval/UEval
+  domains: all
+  out_dir: output/ueval/bagel
+  max_samples: 0
+  resume: true

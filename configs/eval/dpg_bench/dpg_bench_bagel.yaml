@@ -1,0 +1,25 @@
+inference:
+  backbone: bagel
+  backbone_cfg:
+    model_path: pretrained_models/BAGEL-7B-MoT
+    bagel_root: src/umm/backbones/bagel/Bagel
+    max_mem_per_gpu: 36GiB
+    offload_folder: ./tmp/offload-${LOCAL_RANK} # 多卡评测时要打开这个
+    seed: 42
+    distributed_single_gpu: true
+    generation_cfg:
+      num_timesteps: 50
+
+dpg_bench:
+  prompts_dir: eval/generation/dpg_bench/prompts
+  image_output_dir: output/dpg_bench/bagel
+  resolution: 512
+  eval_python: /wangx1211/miniconda3/envs/dpg_eval/bin/python  # TODO: configure for your environment
+  eval_env_bin: /wangx1211/miniconda3/envs/dpg_eval/bin  # TODO: configure for your environment
+  score_output_path: output/dpg_bench/bagel/final_score.json
+  images_per_prompt: 4
+  gpus: 8
+  eval_processes: 8
+  bagel_multiprocess: true
+  overwrite: false
+  skip_eval: false

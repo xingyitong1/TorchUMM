@@ -1,0 +1,24 @@
+eval:
+  benchmark: mmbench
+
+inference:
+  backbone: scale_rae
+  backbone_cfg:
+    scale_rae_root: /wangx1211/xyt/Scale-RAE
+    model_path: nyu-visionx/Scale-RAE-Qwen1.5B_DiT2.4B
+    seed: 42
+    understanding_cfg:
+      max_new_tokens: 256
+
+mmbench:
+  datasets: [MMBench_TEST_EN_V11, MMBench_TEST_CN_V11]
+  dataset_paths:
+    MMBench_TEST_EN_V11: ${UMM_DATASETS}/mmbench/MMBench_TEST_EN_V11.tsv
+    MMBench_TEST_CN_V11: ${UMM_DATASETS}/mmbench/MMBench_TEST_CN_V11.tsv
+  out_dir: output/mmbench/scale_rae
+  score_output_path: output/mmbench/scale_rae/summary.json
+  mode: generate
+  resume: true
+  llm_extract:
+    model_path: ${UMM_MODEL_CACHE}/evaluator/Qwen3-32B-AWQ
+    max_new_tokens: 64

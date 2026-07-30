@@ -1,0 +1,34 @@
+eval:
+  benchmark: ueval
+
+inference:
+  backbone: show_o2
+  backbone_cfg:
+    vae_path: ${UMM_MODEL_CACHE}/show_o2/Wan2.1_VAE.pth
+    model_path: ${UMM_MODEL_CACHE}/show_o2/show-o2-7B
+    show_o_root: ${UMM_CODEBASE}/model/Show-o
+    version: 2
+    seed: 42
+    torch_dtype: bfloat16
+    generation_cfg:
+      guidance_scale: 3.0
+      generation_timesteps: 50
+      batch_size: 1
+    understanding_cfg:
+      max_new_tokens: 5120
+      do_sample: false
+      use_clip_vit: true
+
+ueval:
+  mode: full
+  hf_dataset: zlab-princeton/UEval
+  domains: all
+  out_dir: output/ueval/show_o2
+  max_samples: 0
+  resume: true
+  score_output_path: output/ueval/show_o2/eval_results.json
+  scoring:
+    text_model: Qwen/Qwen3-32B
+    vl_model: Qwen/Qwen2.5-VL-72B-Instruct
+    text_field: text_answer
+    image_field: image_answer

@@ -1,0 +1,36 @@
+train:
+  pipeline: bagel
+  cwd: src/umm/post_training/sft/bagel/Bagel
+  entrypoint: torchrun
+  script: train/pretrain_unified_navit.py
+  env:
+    PYTHONPATH: .
+    WANDB_PROJECT: bagel-finetune
+  torchrun:
+    nnodes: 1
+    node_rank: 0
+    nproc_per_node: 8
+    master_addr: 127.0.0.1
+    master_port: 29501
+  args:
+    dataset_config_file: ./data/configs/example.yaml
+    model_path: /wangx1211/xyt/TorchUMM/pretrained_models/BAGEL-7B-MoT
+    wandb_project: bagel-finetune
+    wandb_offline: true
+    layer_module: Qwen2MoTDecoderLayer
+    max_latent_size: 64
+    resume-from: /wangx1211/xyt/TorchUMM/pretrained_models/BAGEL-7B-MoT
+    finetune_from_hf: True
+    auto_resume: True
+    resume-model-only: True
+    finetune-from-ema: True
+    log_every: 1
+    lr: 2e-5
+    num_workers: 0
+    num_replicate: 1
+    num_shard: 8
+    save_every: 1000
+    results_dir: ./results/
+    expected_num_tokens: 4096 # 10240
+    max_num_tokens: 5012 # 11520
+    max_num_tokens_per_sample: 4096 # 10240

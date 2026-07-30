@@ -1,0 +1,27 @@
+eval:
+  benchmark: mmbench
+
+inference:
+  backbone: janus_pro
+  backbone_cfg:
+    model_path: ${UMM_MODEL_CACHE}/janus_pro/Janus-Pro-7B
+    janus_root: ${UMM_CODEBASE}/model/janus_pro/Janus
+    seed: 42
+    torch_dtype: bfloat16
+    understanding_cfg:
+      max_new_tokens: 2048
+      do_sample: false
+      use_cache: true
+
+mmbench:
+  datasets: [MMBench_TEST_EN_V11, MMBench_TEST_CN_V11]
+  dataset_paths:
+    MMBench_TEST_EN_V11: ${UMM_DATASETS}/mmbench/MMBench_TEST_EN_V11.tsv
+    MMBench_TEST_CN_V11: ${UMM_DATASETS}/mmbench/MMBench_TEST_CN_V11.tsv
+  out_dir: output/mmbench/janus_pro
+  score_output_path: output/mmbench/janus_pro/summary.json
+  resume: true
+  mode: generate
+  llm_extract:
+    model_path: ${UMM_MODEL_CACHE}/evaluator/Qwen3-32B-AWQ
+    max_new_tokens: 64

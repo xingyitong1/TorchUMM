@@ -1,0 +1,15 @@
+inference:
+  infer_config: configs/inference/scale_rae_generation.yaml
+
+dpg_bench:
+  prompts_dir: eval/generation/dpg_bench/prompts
+  image_output_dir: output/dpg_bench/scale_rae
+  resolution: 512
+  eval_python: /wangx1211/miniconda3/envs/dpg_eval/bin/python  # TODO: configure for your environment
+  eval_env_bin: /wangx1211/miniconda3/envs/dpg_eval/bin  # TODO: configure for your environment
+  score_output_path: output/dpg_bench/scale_rae/final_score.json
+  images_per_prompt: 4
+  gpus: 8
+  eval_processes: 8
+  overwrite: false
+  skip_eval: false

@@ -1,0 +1,34 @@
+eval:
+  benchmark: mmbench
+
+inference:
+  backbone: emu3_5
+  backbone_cfg:
+    model_path: ${UMM_MODEL_CACHE}/emu3_5/Emu3.5
+    vq_path: ${UMM_MODEL_CACHE}/emu3_5/Emu3.5-VisionTokenizer
+    emu3_5_root: ${UMM_CODEBASE}/model/Emu3.5
+    use_vllm: true
+    tensor_parallel_size: 2
+    gpu_memory_utilization: 0.7
+    classifier_free_guidance: 2.0
+    image_area: 518400
+
+    generation_cfg:
+      classifier_free_guidance: 2.0
+      max_new_tokens: 512
+
+    understanding_cfg:
+      image_area: 518400
+
+mmbench:
+  datasets: [MMBench_TEST_EN_V11, MMBench_TEST_CN_V11]
+  dataset_paths:
+    MMBench_TEST_EN_V11: ${UMM_DATASETS}/mmbench/MMBench_TEST_EN_V11.tsv
+    MMBench_TEST_CN_V11: ${UMM_DATASETS}/mmbench/MMBench_TEST_CN_V11.tsv
+  out_dir: output/mmbench/emu3_5
+  score_output_path: output/mmbench/emu3_5/summary.json
+  resume: true
+  mode: generate
+  llm_extract:
+    model_path: ${UMM_MODEL_CACHE}/evaluator/Qwen3-32B-AWQ
+    max_new_tokens: 64

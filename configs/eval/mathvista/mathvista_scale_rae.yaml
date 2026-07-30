@@ -1,0 +1,24 @@
+eval:
+  benchmark: mathvista
+
+inference:
+  backbone: scale_rae
+  backbone_cfg:
+    scale_rae_root: /wangx1211/xyt/Scale-RAE
+    model_path: nyu-visionx/Scale-RAE-Qwen1.5B_DiT2.4B
+    seed: 42
+    understanding_cfg:
+      max_new_tokens: 512
+
+mathvista:
+  mode: generate
+  resume: true
+  gt_file: data/MathVista/annot_testmini.json
+  root: AI4Math/MathVista
+  cache_dir: data/MathVista
+  datasets: [MathVista_testmini]
+  out_dir: output/mathvista/scale_rae
+  score_output_path: output/mathvista/scale_rae/summary.json
+  llm_extract:
+    model_path: ${UMM_MODEL_CACHE}/evaluator/Qwen3-32B-AWQ
+    max_new_tokens: 2048
