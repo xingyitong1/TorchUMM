@@ -6,6 +6,7 @@ from umm.core.config import load_config
 from umm.post_training.recA.pipeline import run_reca_train
 from umm.post_training.unicot.pipeline import run_unicot_train
 from umm.post_training.sft.bagel.pipeline import run_bagel_train
+from umm.post_training.sft.omnigen2.pipeline import run_omnigen2_sft_train
 from umm.post_training.IRG.pipeline import run_irg_train
 from umm.post_training.unigame.pipeline import run_unigame_train
 from umm.post_training.unipath.pipeline import run_unipath_train
@@ -33,6 +34,9 @@ def run_train_command(args: Any) -> int:
         return 0
     if pipeline == "bagel":
         run_bagel_train(cfg, config_path=args.config)
+        return 0
+    if pipeline == "omnigen2_sft":
+        run_omnigen2_sft_train(cfg, config_path=args.config)
         return 0
     if pipeline == "irg":
         run_irg_train(cfg, config_path=args.config)

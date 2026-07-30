@@ -1,0 +1,21 @@
+# Load a joint-SFT artifact without copying the base OmniGen2 checkpoint.
+inference:
+  backbone: omnigen2
+  backbone_cfg:
+    model_path: ${OMNIGEN2_MODEL_PATH}
+    omnigen2_root: ${OMNIGEN2_ROOT}
+    transformer_path: ${OMNIGEN2_ARTIFACT}/transformer
+    text_encoder_path: ${OMNIGEN2_ARTIFACT}/text_encoder
+    device: cuda:0
+    device_map: cuda:0
+    torch_dtype: bfloat16
+
+  request:
+    task: generation
+    prompt: "A small orange cat sitting on a book in a sunlit library"
+    params:
+      height: 1024
+      width: 1024
+      num_inference_steps: 50
+      text_guidance_scale: 4.0
+      seed: 42

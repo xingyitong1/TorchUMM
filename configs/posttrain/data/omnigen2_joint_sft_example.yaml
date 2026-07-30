@@ -1,0 +1,12 @@
+# Every source is JSONL (or a JSON list). `weight` controls the sampling ratio
+# between source kinds.  Relative image paths resolve against image_root.
+sources:
+  - kind: generation
+    path: ${OMNIGEN2_DATA_ROOT}/generation.jsonl
+    image_root: ${OMNIGEN2_DATA_ROOT}/images
+    weight: 1.0
+
+  - kind: vqa
+    path: ${OMNIGEN2_DATA_ROOT}/vqa.jsonl
+    image_root: ${OMNIGEN2_DATA_ROOT}/images
+    weight: 1.0

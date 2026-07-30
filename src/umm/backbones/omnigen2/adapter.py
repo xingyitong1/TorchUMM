@@ -34,6 +34,12 @@ class OmniGen2Backbone:
         self.device = device
         self.torch_dtype = torch_dtype
         self.device_map = kwargs.get("device_map", device)
+        # A post-training run can export only the components it changed.  Keep
+        # the base pipeline in ``model_path`` and overlay those components at
+        # load time instead of duplicating the complete OmniGen2 checkpoint.
+        self.transformer_path = kwargs.get("transformer_path")
+        self.text_encoder_path = kwargs.get("text_encoder_path")
+        self.transformer_lora_path = kwargs.get("transformer_lora_path")
         self.enable_cpu_offload = kwargs.get("enable_cpu_offload", False)
         self.enable_sequential_cpu_offload = kwargs.get("enable_sequential_cpu_offload", False)
 
@@ -125,6 +131,10 @@ class OmniGen2Backbone:
             self.pipeline = OmniGen2Pipeline.from_pretrained(
                 self.model_path, torch_dtype=torch_dtype,
             )
+
+        self._apply_component_overrides(self.pipeline)
+
+        if dm not in ("cuda", "balanced"):
             self.pipeline.to(self.device)
 
         if not hasattr(self.pipeline.transformer, "enable_teacache"):
@@ -133,6 +143,68 @@ class OmniGen2Backbone:
             self.pipeline.enable_model_cpu_offload()
         if self.enable_sequential_cpu_offload:
             self.pipeline.enable_sequential_cpu_offload()
+
+    def _apply_component_overrides(self, pipeline: Any) -> None:
+        """Overlay a post-training artifact on an already loaded base pipeline.
+
+        Full joint SFT updates both the diffusion transformer and the Qwen
+        multimodal language model.  Keeping them in separate directories makes
+        artifacts small and lets one base model serve many experiments.
+        ``transformer_lora_path`` follows OmniGen2's official LoRA export and
+        only affects image generation/editing; it intentionally leaves the
+        language model unchanged.
+        """
+        if self.device_map == "balanced" and any(
+            (self.transformer_path, self.text_encoder_path, self.transformer_lora_path)
+        ):
+            raise ValueError(
+                "OmniGen2 component overlays require a single-device `device_map` "
+                "(for example `cuda:0`); `balanced` cannot redispatch replacement modules."
+            )
+        torch_dtype = self._resolve_dtype()
+        if self.transformer_path:
+            from omnigen2.models.transformers.transformer_omnigen2 import (
+                OmniGen2Transformer2DModel,
+            )
+
+            path = str(Path(self.transformer_path).expanduser())
+            print(f"Loading fine-tuned OmniGen2 transformer from {path}...")
+            pipeline.transformer = OmniGen2Transformer2DModel.from_pretrained(
+                path, torch_dtype=torch_dtype
+            )
+            if isinstance(self.device_map, str) and self.device_map.startswith("cuda"):
+                pipeline.transformer.to(self.device)
+
+        if self.text_encoder_path:
+            path = str(Path(self.text_encoder_path).expanduser())
+            print(f"Loading fine-tuned OmniGen2 text encoder from {path}...")
+            # The base pipeline already instantiated the exact MLLM class it
+            # needs, so reusing that class avoids version-specific imports.
+            pipeline.mllm = type(pipeline.mllm).from_pretrained(
+                path, torch_dtype=torch_dtype
+            )
+            if isinstance(self.device_map, str) and self.device_map.startswith("cuda"):
+                pipeline.mllm.to(self.device)
+            try:
+                from transformers import AutoProcessor
+
+                pipeline.processor = AutoProcessor.from_pretrained(
+                    path, trust_remote_code=True
+                )
+            except Exception as exc:
+                # A text encoder artifact may deliberately omit processor
+                # files; the base model's processor remains valid in that case.
+                print(f"Keeping base OmniGen2 processor: {exc}")
+
+        self._load_transformer_lora(pipeline)
+
+    def _load_transformer_lora(self, pipeline: Any) -> None:
+        """Load an official LoRA artifact when the pipeline exposes the mixin."""
+        if not self.transformer_lora_path or not hasattr(pipeline, "load_lora_weights"):
+            return
+        path = str(Path(self.transformer_lora_path).expanduser())
+        print(f"Loading OmniGen2 transformer LoRA from {path}...")
+        pipeline.load_lora_weights(path)
 
     def _ensure_pipeline(self) -> None:
         """Lazy-load OmniGen2Pipeline (used for t2i and editing)."""
@@ -151,6 +223,10 @@ class OmniGen2Backbone:
                 mllm=self.chat_pipeline.mllm,
                 processor=self.chat_pipeline.processor,
             )
+            # The chat pipeline has no OmniGen2 LoRA loader mixin.  If it was
+            # created first, load the official transformer adapter now that a
+            # generation pipeline exists.
+            self._load_transformer_lora(self.pipeline)
             if not hasattr(self.pipeline.transformer, "enable_teacache"):
                 self.pipeline.transformer.enable_teacache = False
         else:
@@ -194,6 +270,10 @@ class OmniGen2Backbone:
                 self.chat_pipeline = OmniGen2ChatPipeline.from_pretrained(
                     self.model_path, torch_dtype=torch_dtype,
                 )
+
+            self._apply_component_overrides(self.chat_pipeline)
+
+            if dm not in ("cuda", "balanced"):
                 self.chat_pipeline.to(self.device)
 
             if hasattr(self.chat_pipeline, "transformer") and not hasattr(self.chat_pipeline.transformer, "enable_teacache"):
@@ -211,7 +291,10 @@ class OmniGen2Backbone:
         """Load or update configuration."""
         changed = False
         for key, attr in [("model_path", "model_path"), ("device", "device"),
-                          ("torch_dtype", "torch_dtype"), ("device_map", "device_map")]:
+                          ("torch_dtype", "torch_dtype"), ("device_map", "device_map"),
+                          ("transformer_path", "transformer_path"),
+                          ("text_encoder_path", "text_encoder_path"),
+                          ("transformer_lora_path", "transformer_lora_path")]:
             if key in cfg:
                 if cfg[key] != getattr(self, attr):
                     changed = True
