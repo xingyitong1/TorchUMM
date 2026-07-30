@@ -1,9 +1,9 @@
 inference:
   backbone: scale_rae
   backbone_cfg:
-    scale_rae_root: /wangx1211/xyt/Scale-RAE
-    model_path: /wangx1211/xyt/Scale-RAE_copy/pretrained_hg/Scale-RAE-Qwen1.5B_DiT2.4B
-    decoder_repo: /wangx1211/xyt/Scale-RAE_copy/pretrained_hg/siglip2_decoder
+    scale_rae_root: /home/zwl/xyt/Scale-RAE
+    model_path: pretrained_models/Scale-RAE-Qwen1.5B_DiT2.4B-64ep
+    decoder_repo: pretrained_models/pretrained_hg/siglip2_decoder
     seed: 42
   request:
     task: generation

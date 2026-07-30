@@ -67,6 +67,7 @@ tb_logs/
 runs/
 checkpoints/
 checkpoint/
+pretrained_models/
 ckpt/
 
 # Generated inference, training, and evaluation outputs
