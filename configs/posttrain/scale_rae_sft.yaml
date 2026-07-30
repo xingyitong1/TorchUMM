@@ -1,0 +1,57 @@
+# Phase-3 Scale-RAE SFT on CUDA GPUs.
+# `model_path` is a completed Stage-2 checkpoint: a HuggingFace directory / hub
+# ID, or the official TPU artifact directory containing model.pth.zstd.
+train:
+  pipeline: scale_rae_sft
+  scale_rae_root: ${SCALE_RAE_ROOT}
+  output_dir: ${UMM_OUTPUTS}/scale_rae_sft
+  seed: 42
+
+  model:
+    model_path: ${SCALE_RAE_STAGE2_MODEL_PATH}
+
+  # Use exactly one of `data_path` or `sources`.
+  data:
+    data_path: ${SCALE_RAE_SFT_DATA}
+    image_folder: ${SCALE_RAE_IMAGE_FOLDER}
+    max_length: 1024
+    # For weighted mixing, replace data_path/image_folder with, for example:
+    # sources:
+    #   - data_path: /data/generation.jsonl
+    #     image_folder: /data/images
+    #     weight: 2.0
+    #   - data_path: /data/vqa.jsonl
+    #     image_folder: /data/images
+    #     weight: 1.0
+    # samples_per_epoch: 100000
+
+  optimization:
+    batch_size: 1
+    gradient_accumulation_steps: 8
+    max_steps: 1000
+    learning_rate: 5.0e-6
+    diff_head_lr: 5.0e-5
+    betas: [0.9, 0.95]
+    weight_decay: 0.0
+    adam_epsilon: 1.0e-8
+    lr_scheduler: cosine  # cosine | constant
+    warmup_steps: 50
+    max_grad_norm: 1.0
+    gradient_checkpointing: true
+    num_workers: 4
+    logging_steps: 10
+    checkpoint_every: 500
+    export_every: 500
+    resume_from: latest  # latest | /absolute/path/to/checkpoints/step-N | ""
+
+  # One process per GPU. FSDP FULL_SHARD is fixed by the training runtime.
+  distributed:
+    nproc_per_node: 4
+    nnodes: 1
+
+  fsdp:
+    cpu_offload: false
+
+  env:
+    # Optional caches/logging, e.g. HF_HOME, WANDB_PROJECT, WANDB_MODE.
+    TOKENIZERS_PARALLELISM: "false"

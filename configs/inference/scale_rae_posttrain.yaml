@@ -1,0 +1,15 @@
+inference:
+  backbone: scale_rae
+  backbone_cfg:
+    scale_rae_root: ${SCALE_RAE_ROOT}
+    # Use exports/step-N, never checkpoints/step-N.
+    model_path: ${SCALE_RAE_SFT_EXPORT}
+    decoder_repo: nyu-visionx/siglip2_decoder
+    seed: 42
+  request:
+    task: generation
+    prompt: "A studio photo of an orange cat on a windowsill"
+    output_path: output/scale_rae/posttrain.png
+    params:
+      guidance_level: 1.0
+      max_new_tokens: 1024
