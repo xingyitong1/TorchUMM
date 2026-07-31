@@ -1,0 +1,22 @@
+# MME is a single-image understanding benchmark.
+eval:
+  benchmark: mme
+
+inference:
+  backbone: openuni
+  backbone_cfg:
+    openuni_root: ${OPENUNI_ROOT}
+    config_path: configs/models/openuni_b_internvl3_1b_sana_0_6b_512_hf.py
+    checkpoint_path: ${OPENUNI_CHECKPOINT}
+    device: cuda:0
+    torch_dtype: bfloat16
+    understanding_cfg:
+      max_new_tokens: 128
+      do_sample: false
+
+mme:
+  root: src/umm/eval/internvl_chat/eval/mme/Your_Results
+  image_root: data/mme/MME_Benchmark_release_version
+  out_dir: output/mme/openuni
+  score_output_path: output/mme/openuni/summary.json
+  run_calculation: true

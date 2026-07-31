@@ -1,0 +1,28 @@
+# MathVista testmini uses one image per visual question.
+eval:
+  benchmark: mathvista
+
+inference:
+  backbone: openuni
+  backbone_cfg:
+    openuni_root: ${OPENUNI_ROOT}
+    config_path: configs/models/openuni_b_internvl3_1b_sana_0_6b_512_hf.py
+    checkpoint_path: ${OPENUNI_CHECKPOINT}
+    device: cuda:0
+    torch_dtype: bfloat16
+    understanding_cfg:
+      max_new_tokens: 512
+      do_sample: false
+
+mathvista:
+  mode: generate
+  resume: true
+  gt_file: data/MathVista/annot_testmini.json
+  root: AI4Math/MathVista
+  cache_dir: data/MathVista
+  datasets: [MathVista_testmini]
+  out_dir: output/mathvista/openuni
+  score_output_path: output/mathvista/openuni/summary.json
+  llm_extract:
+    model_path: ${UMM_MODEL_CACHE}/evaluator/Qwen3-32B-AWQ
+    max_new_tokens: 2048

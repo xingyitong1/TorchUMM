@@ -1,0 +1,28 @@
+# MMBench is a single-image understanding benchmark.
+eval:
+  benchmark: mmbench
+
+inference:
+  backbone: openuni
+  backbone_cfg:
+    openuni_root: ${OPENUNI_ROOT}
+    config_path: configs/models/openuni_b_internvl3_1b_sana_0_6b_512_hf.py
+    checkpoint_path: ${OPENUNI_CHECKPOINT}
+    device: cuda:0
+    torch_dtype: bfloat16
+    understanding_cfg:
+      max_new_tokens: 128
+      do_sample: false
+
+mmbench:
+  datasets: [MMBench_TEST_EN_V11, MMBench_TEST_CN_V11]
+  dataset_paths:
+    MMBench_TEST_EN_V11: ${UMM_DATASETS}/mmbench/MMBench_TEST_EN_V11.tsv
+    MMBench_TEST_CN_V11: ${UMM_DATASETS}/mmbench/MMBench_TEST_CN_V11.tsv
+  out_dir: output/mmbench/openuni
+  score_output_path: output/mmbench/openuni/summary.json
+  mode: generate
+  resume: true
+  llm_extract:
+    model_path: ${UMM_MODEL_CACHE}/evaluator/Qwen3-32B-AWQ
+    max_new_tokens: 64

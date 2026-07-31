@@ -10,6 +10,7 @@ _EXPORTS = {
     "JanusFlowBackbone": ("umm.backbones.janus_flow", "JanusFlowBackbone"),
     "MMaDABackbone": ("umm.backbones.mmada", "MMaDABackbone"),
     "OvisU1Backbone": ("umm.backbones.ovis_u1", "OvisU1Backbone"),
+    "OpenUniBackbone": ("umm.backbones.openuni", "OpenUniBackbone"),
 }
 
 __all__ = list(_EXPORTS)

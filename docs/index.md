@@ -36,6 +36,7 @@ TorchUMM provides a single, config-driven interface for running, evaluating, and
 | [Bagel](https://github.com/jpthu17/Bagel)              |    7B     |    Yes    |   Yes   | Yes |   [guide](models/bagel.md)   |
 | [DeepGen](https://github.com/deepgenteam/DeepGen)      |    5B     |     No    |   Yes   | Yes | [guide](models/deepgen.md)  |
 | [OmniGen2](https://github.com/VectorSpaceLab/OmniGen2) |    7B     |    Yes    |   Yes   | Yes | [guide](models/omnigen2.md) |
+| [OpenUni](https://github.com/wusize/OpenUni)          | 1.1B, 3.1B |   Yes    |   Yes   | Yes  | [guide](models/openuni.md) |
 | [Emu3](https://github.com/baaivision/Emu3)             |    8B     |    Yes    |   Yes   |  No  |   [guide](models/emu3.md)   |
 | [Emu3.5](https://github.com/baaivision/Emu3.5)         |    34B    |    Yes    |   Yes   |  Yes  |  [guide](models/emu3_5.md)  |
 | [MMaDA](https://github.com/Gen-Verse/MMaDA)            |    8B     |    Yes    |   Yes   |  No  |  [guide](models/mmada.md)    |

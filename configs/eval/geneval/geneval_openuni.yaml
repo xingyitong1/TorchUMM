@@ -1,0 +1,20 @@
+eval:
+  benchmark: geneval
+
+inference:
+  infer_config: configs/inference/openuni_generation.yaml
+
+geneval:
+  metadata_path: ${UMM_CODEBASE}/model/geneval/prompts/evaluation_metadata.jsonl
+  out_dir: output/geneval/openuni
+  images_per_prompt: 4
+  max_samples: 0
+  resume: true
+  score_output_path: output/geneval/openuni/summary.json
+  mode: full
+  vlm_eval:
+    enabled: false
+  detection_eval:
+    enabled: true
+    model_path: ${UMM_MODEL_CACHE}/evaluator
+  run_scoring: true

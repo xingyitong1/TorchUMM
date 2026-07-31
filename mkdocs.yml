@@ -69,6 +69,7 @@ nav:
   - Models:
     - Overview: models/index.md
     - Bagel: models/bagel.md
+    - OpenUni: models/openuni.md
     - OmniGen2: models/omnigen2.md
     - Emu3: models/emu3.md
     - Emu3.5: models/emu3_5.md

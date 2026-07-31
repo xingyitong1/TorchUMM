@@ -192,8 +192,9 @@ def run_generation(
         collected: list[Image.Image] = []
         while len(collected) < images_per_prompt:
             sample_params = dict(generation_params)
-            if backbone == "scale_rae":
+            if backbone in {"openuni", "scale_rae"}:
                 sample_params["seed"] = base_seed + (idx - 1) * images_per_prompt + len(collected)
+            if backbone == "scale_rae":
                 prompt = "Can you generate an image of " + prompt
             payload = {
                 "backbone": backbone,

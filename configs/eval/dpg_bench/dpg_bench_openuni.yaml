@@ -1,0 +1,15 @@
+eval:
+  benchmark: dpg_bench
+
+inference:
+  infer_config: configs/inference/openuni_generation.yaml
+
+dpg_bench:
+  prompts_dir: eval/generation/dpg_bench/prompts
+  image_output_dir: output/dpg_bench/openuni
+  resolution: 512
+  score_output_path: output/dpg_bench/openuni/final_score.json
+  images_per_prompt: 4
+  gpus: 1
+  overwrite: false
+  skip_eval: false

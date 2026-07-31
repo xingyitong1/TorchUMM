@@ -24,6 +24,7 @@ _BUILTIN_BACKBONES = {
     "mmada": ("umm.backbones.mmada", "MMaDABackbone"),
     "ovis_u1": ("umm.backbones.ovis_u1", "OvisU1Backbone"),
     "scale_rae": ("umm.backbones.scale_rae", "ScaleRAEBackbone"),
+    "openuni": ("umm.backbones.openuni", "OpenUniBackbone"),
 }
 
 

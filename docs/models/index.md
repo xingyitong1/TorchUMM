@@ -1,6 +1,6 @@
 # Models Overview
 
-TorchUMM integrates thirteen multimodal models through a unified backbone adapter interface. Each model is wrapped as a `BackboneAdapter` that exposes a common API for generation, understanding, and (where supported) editing.
+TorchUMM integrates multimodal models through a unified backbone adapter interface. Each model is wrapped as a `BackboneAdapter` that exposes a common API for generation, understanding, and (where supported) editing.
 
 ---
 
@@ -11,6 +11,7 @@ TorchUMM integrates thirteen multimodal models through a unified backbone adapte
 | [Bagel](https://github.com/jpthu17/Bagel) | 7B | Yes | Yes | Yes | [bagel.md](bagel.md) |
 | [DeepGen](https://github.com/deepgenteam/DeepGen) | 5B | No | Yes | Yes | [deepgen.md](deepgen.md) |
 | [OmniGen2](https://github.com/VectorSpaceLab/OmniGen2) | 7B | Yes | Yes | Yes | [omnigen2.md](omnigen2.md) |
+| [OpenUni](https://github.com/wusize/OpenUni) | 1.1B, 3.1B | Yes | Yes | Yes | [openuni.md](openuni.md) |
 | [Emu3](https://github.com/baaivision/Emu3) | 8B | Yes | Yes | No | [emu3.md](emu3.md) |
 | [Emu3.5](https://github.com/baaivision/Emu3.5) | 34B | Yes | Yes | Yes | [emu3_5.md](emu3_5.md) |
 | [MMaDA](https://github.com/Gen-Verse/MMaDA) | 8B | Yes | Yes | No | [mmada.md](mmada.md) |
@@ -37,6 +38,12 @@ A 5B multimodal model (3B VLM + 2B DiT) supporting text-to-image generation and 
 ### OmniGen2
 
 A unified multimodal model that handles image understanding, text-to-image generation, and image editing within a single architecture. Backbone key: `omnigen2`. See [OmniGen2 guide](omnigen2.md).
+
+### OpenUni
+
+An InternVL3-conditioned SANA model supporting text-to-image generation,
+image editing, and InternVL3 image understanding. Backbone key: `openuni`.
+See [OpenUni guide](openuni.md).
 
 ### Emu3
 

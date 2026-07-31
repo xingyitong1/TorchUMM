@@ -68,7 +68,7 @@
 
 **Key features:**
 
-- **Pluggable backbone architecture** — 14 multimodal model adapters with a unified inference interface
+- **Pluggable backbone architecture** — 15 multimodal model adapters with a unified inference interface
 - **Comprehensive evaluation** — 10+ benchmarks covering generation, understanding, and editing
 - **Post-training support** — SFT, IRG, recA, UniCot, Unigame
 - **Cloud-native** — seamless scaling to cloud GPUs via [Modal](https://modal.com) ([details](modal/README.md))
@@ -83,6 +83,7 @@
 | [Bagel](https://github.com/jpthu17/Bagel)              |    7B     |     ✅     |    ✅    |  ✅  |   [guide](docs/models/bagel.md)   |
 | [DeepGen](https://github.com/deepgenteam/DeepGen)      |    5B     |     ❌     |    ✅    |  ✅  | [guide](docs/models/deepgen.md)  |
 | [OmniGen2](https://github.com/VectorSpaceLab/OmniGen2) |    7B     |     ✅     |    ✅    |  ✅  | [guide](docs/models/omnigen2.md) |
+| [OpenUni](https://github.com/wusize/OpenUni)          | 1.1B, 3.1B |    ✅     |    ✅    |  ✅  | [guide](docs/models/openuni.md) |
 | [Emu3](https://github.com/baaivision/Emu3)             |    8B     |     ✅     |    ✅    |  ❌  |   [guide](docs/models/emu3.md)   |
 | [Emu3.5](https://github.com/baaivision/Emu3.5)         |    34B    |     ✅     |    ✅    |  ✅  |  [guide](docs/models/emu3_5.md)  |
 | [MMaDA](https://github.com/Gen-Verse/MMaDA)                    |    8B     |     ✅     |    ✅    |  ❌  |  [guide](docs/models/mmada.md)    |
