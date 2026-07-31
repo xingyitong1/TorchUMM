@@ -86,6 +86,8 @@ nav:
     - Benchmarks: evaluation/benchmarks.md
     - Results: evaluation/results.md
     - Reproducing: evaluation/reproducing.md
-  - Post-Training: post-training.md
+  - Post-Training:
+    - Overview: post-training.md
+    - OpenUni SFT: post-training-openuni.md
   - Architecture: architecture.md
   - Cloud (Modal): cloud.md

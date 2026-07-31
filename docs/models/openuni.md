@@ -69,3 +69,9 @@ PYTHONPATH=src python -m umm.cli.main eval \
 
 These configs reuse TorchUMM's existing generation and scoring runners. The
 external benchmark data and scoring environments are still required.
+
+## SFT
+
+OpenUni SFT is available through the unified post-training CLI. See
+[OpenUni SFT](../post-training-openuni.md) for dataset preparation, variant
+selection, and checkpoint output details.

@@ -666,6 +666,7 @@ TorchUMM supports multiple post-training strategies:
 | :--------------- | :----------------------------------------- | :---------------------------------------------------------- |
 | **SFT**    | Supervised fine-tuning                     | `configs/posttrain/bagel_sft.yaml`                        |
 | **OmniGen2 joint SFT** | Generation/editing/VQA SFT with component-overlay export | `configs/posttrain/omnigen2_sft.yaml` |
+| **OpenUni SFT** | Official OpenUni MMEngine SFT through the unified CLI | `configs/posttrain/openuni_sft.yaml` |
 | **IRG**    | Interleaved Reasoning Generation (2-stage) | `configs/posttrain/irg_stage1.yaml` / `irg_stage2.yaml` |
 | **recA**   | Reconstruction Alignment                   | `configs/posttrain/recA.yaml`                             |
 | **UniCot** | Unified Chain-of-Thought training (LoRA)   | `configs/posttrain/unicot.yaml`                           |
