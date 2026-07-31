@@ -23,6 +23,7 @@ dist/
 .eggs/
 *.egg
 pip-wheel-metadata/
+tests/
 
 # Python environments and tool caches
 .venv/
