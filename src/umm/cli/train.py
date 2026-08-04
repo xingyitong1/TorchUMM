@@ -4,6 +4,7 @@ from typing import Any
 
 from umm.core.config import load_config
 from umm.post_training.recA.pipeline import run_reca_train
+from umm.post_training.ross.pipeline import run_ross_train
 from umm.post_training.unicot.pipeline import run_unicot_train
 from umm.post_training.sft.bagel.pipeline import run_bagel_train
 from umm.post_training.sft.omnigen2.pipeline import run_omnigen2_sft_train
@@ -30,6 +31,9 @@ def run_train_command(args: Any) -> int:
     pipeline = cfg.get("pipeline", "recA")
     if pipeline == "recA":
         run_reca_train(cfg, config_path=args.config)
+        return 0
+    if pipeline == "ross":
+        run_ross_train(cfg, config_path=args.config)
         return 0
     if pipeline == "unicot":
         run_unicot_train(cfg, config_path=args.config)

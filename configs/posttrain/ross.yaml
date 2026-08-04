@@ -1,0 +1,34 @@
+train:
+  pipeline: ross
+  cwd: src/umm/post_training/ross/BAGEL
+  env:
+    PYTHONPATH: .
+  torchrun:
+    nnodes: 1
+    node_rank: 0
+    nproc_per_node: 4
+    master_addr: localhost
+    master_port: 12345
+  script: train/pretrain_unified_navit.py
+  args:
+    model_path: ${UMM_MODEL_CACHE}/bagel/BAGEL-7B-MoT
+    dataset_config_file: data/configs/example.yaml
+    layer_module: Qwen2MoTDecoderLayer
+    # 512 / (VAE downsample 8 * latent patch 2) = 32.
+    max_latent_size: 32
+    freeze_vae: true
+    freeze_vit: true
+    freeze_und: false
+    ce_weight: 1.0
+    ross_loss_weight: 1.0
+    finetune_from_ema: true
+    resume_from: ${UMM_MODEL_CACHE}/bagel/BAGEL-7B-MoT
+    results_dir: ./results
+    checkpoint_dir: ./checkpoints
+    log_every: 1
+    wandb_runid: 1
+    use_flex: true
+    num_replicate: 1
+    num_shard: 4
+    lr: 0.00004
+    total_steps: 1000
