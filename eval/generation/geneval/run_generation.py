@@ -147,7 +147,7 @@ def _clear_workspace(workspace: Path) -> None:
 # ---------------------------------------------------------------------------
 
 # Backbones that need seed passed explicitly in params
-_SEED_IN_PARAMS_BACKBONES = {"omnigen2", "openuni", "scale_rae"}
+_SEED_IN_PARAMS_BACKBONES = {"omnigen2", "openuni", "scale_rae", "bagel_reciprocal"}
 
 
 def _run_generation(

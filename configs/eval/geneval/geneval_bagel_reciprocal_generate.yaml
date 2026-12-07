@@ -1,0 +1,23 @@
+eval:
+  benchmark: geneval
+geneval:
+  mode: generate
+  metadata_path: eval/generation/geneval/prompts/evaluation_metadata.jsonl
+  out_dir: output/geneval/bagel_reciprocal
+  images_per_prompt: 4
+  max_samples: 0
+  resume: true
+  run_scoring: false
+inference:
+  backbone: bagel_reciprocal
+  backbone_cfg:
+    model_path: pretrained_models/BAGEL-7B-MoT
+    checkpoint_path: output/reciprocal/bagel/step-0010000
+    seed: 42
+  request:
+    params:
+      height: 512
+      width: 512
+      num_timesteps: 50
+      cfg_text_scale: 4.0
+      seed: 42

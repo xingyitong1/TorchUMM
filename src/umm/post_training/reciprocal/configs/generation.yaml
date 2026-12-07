@@ -1,0 +1,16 @@
+inference:
+  backbone: bagel_reciprocal
+  backbone_cfg:
+    model_path: pretrained_models/BAGEL-7B-MoT
+    checkpoint_path: output/reciprocal/bagel/step-0010000
+    device: cuda:0
+  request:
+    task: generation
+    prompt: A red panda sitting on a mossy tree branch.
+    params:
+      height: 512
+      width: 512
+      num_timesteps: 50
+      cfg_text_scale: 4.0
+      seed: 42
+    output_path: output/reciprocal/sample.png

@@ -10,6 +10,7 @@ models. All methods are configured via YAML files and launched through the CLI.
 | Method | Description | Config |
 | :--- | :--- | :--- |
 | **SFT** | Supervised fine-tuning on task-specific data | `configs/posttrain/bagel_sft.yaml` |
+| **[Reciprocal BAGEL](post-training-reciprocal.md)** | G2U masked feature prediction, U2G joint semantic/image denoising, and full-image VQA | `configs/posttrain/bagel_reciprocal.yaml` |
 | **OmniGen2 joint SFT** | Full SFT for generation, editing, and visual understanding; official transformer-only LoRA is optional | `configs/posttrain/omnigen2_sft.yaml` |
 | **OpenUni SFT** | Official OpenUni MMEngine SFT with unified TorchUMM launch/config | `configs/posttrain/openuni_sft.yaml` |
 | **Scale-RAE Phase-3 SFT** | GPU FSDP full SFT after official Stage 2 for generation and visual understanding | `configs/posttrain/scale_rae_sft.yaml` |
@@ -101,6 +102,7 @@ The CLI routes to the correct training pipeline based on the `pipeline` field:
 | `pipeline` value | Handler |
 | :--- | :--- |
 | `bagel` | `umm.post_training.sft.bagel.pipeline.run_bagel_train` |
+| `reciprocal` | `umm.post_training.reciprocal.pipeline.run_reciprocal_train` |
 | `omnigen2_sft` | `umm.post_training.sft.omnigen2.pipeline.run_omnigen2_sft_train` |
 | `openuni_sft` | `umm.post_training.sft.openuni.pipeline.run_openuni_sft_train` |
 | `scale_rae_sft` | `umm.post_training.sft.scale_rae.pipeline.run_scale_rae_sft_train` |

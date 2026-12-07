@@ -1,0 +1,51 @@
+train:
+  pipeline: reciprocal
+  backbone: bagel
+  model_path: pretrained_models/BAGEL-7B-MoT
+  torchrun:
+    nnodes: 1
+    nproc_per_node: 8
+    master_addr: 127.0.0.1
+    master_port: 29508
+  seed: 42
+  method:
+    target_layers: [5, 12, 19, 26]  # zero-based outputs of BAGEL's 28 blocks
+    mask_ratio: 0.75
+    predictor_width: 384
+    predictor_depth: 10
+    predictor_heads: 12
+    freeze_generation_encoder: true  # SigLIP + connector, generation forward only
+    semantic_offset: 0.0  # synchronous; e.g. 0.25 enables semantic-first flow
+    timestep_shift: 1.0
+    time_distribution: logit_normal  # uniform matches SFD's extended-interval sampling
+    image_loss_weight: 1.0
+    semantic_loss_weight: 1.0
+    g2u_loss_weight: 1.0
+    ce_loss_weight: 1.0
+    attention_backend: flex
+  data:
+    generation_jsonl: output/reciprocal/data/generation.jsonl
+    understanding_jsonl: output/reciprocal/bagel_example/vlm/llava_ov_si.jsonl
+    understanding_image_root: output/reciprocal/bagel_example/vlm/images
+    generation_batch_size: 1  # per rank; each batch is packed without padding
+    understanding_batch_size: 1
+    vit_edge: 448
+    image_edge: 512
+    text_dropout: 0.1
+    num_workers: 4
+    prefetch_factor: 2
+  training:
+    output_dir: output/reciprocal/bagel
+    parameter_dtype: float32  # FP32 optimizer/master parameters, BF16 computation
+    activation_checkpointing: true
+    # shard_size: 8  # optional HYBRID_SHARD; otherwise FULL_SHARD over all ranks
+    lr: 2.0e-5
+    weight_decay: 0.0  # native BAGEL fine-tuning default
+    betas: [0.9, 0.95]
+    total_steps: 10000
+    warmup_steps: 100
+    gradient_accumulation_steps: 1
+    max_grad_norm: 1.0
+    log_every: 1
+    save_every: 1000
+    # resume_from: output/reciprocal/bagel/step-0001000

@@ -88,6 +88,7 @@ nav:
     - Reproducing: evaluation/reproducing.md
   - Post-Training:
     - Overview: post-training.md
+    - Reciprocal BAGEL: post-training-reciprocal.md
     - OpenUni SFT: post-training-openuni.md
   - Architecture: architecture.md
   - Cloud (Modal): cloud.md

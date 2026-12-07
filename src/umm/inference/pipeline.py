@@ -11,6 +11,7 @@ from umm.inference.multimodal_inputs import InferenceRequest, normalize_request
 
 _BUILTIN_BACKBONES = {
     "bagel": ("umm.backbones.bagel", "BagelBackbone"),
+    "bagel_reciprocal": ("umm.backbones.bagel_reciprocal", "ReciprocalBagelBackbone"),
     "janus_pro": ("umm.backbones.janus_pro", "JanusProBackbone"),
     "show_o": ("umm.backbones.show_o", "ShowOBackbone"),
     "show_o2": ("umm.backbones.show_o", "ShowOBackbone"),
