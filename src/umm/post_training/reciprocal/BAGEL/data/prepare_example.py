@@ -1,6 +1,6 @@
 """Convert the official BAGEL T2I parquet examples to the training manifest.
 
-PYTHONPATH=src python -m umm.post_training.reciprocal.bagel.prepare_example \
+PYTHONPATH=src python -m umm.post_training.reciprocal.BAGEL.data.prepare_example \
     --source output/reciprocal/bagel_example/t2i --output output/reciprocal/data
 """
 

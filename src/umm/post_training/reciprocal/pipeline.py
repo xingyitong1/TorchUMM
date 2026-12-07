@@ -25,7 +25,7 @@ def run_reciprocal_train(cfg, config_path=None):
         if key in launcher:
             cmd.append(f"--{key}={launcher[key]}")
     cmd.extend(str(value) for value in launcher.get("extra_args", []))
-    cmd.append(str(Path(__file__).parent / "bagel" / "train.py"))
+    cmd.append(str(Path(__file__).parent / "BAGEL" / "train" / "pretrain_unified_navit.py"))
     env = os.environ.copy()
     env.update({str(key): str(value) for key, value in cfg.get("env", {}).items() if value is not None})
     # Preserve resolved CLI --set values rather than re-reading the original YAML.

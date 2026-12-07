@@ -1,20 +1,23 @@
 # Reciprocal post-training (BAGEL)
 
 `pipeline: reciprocal` implements G2U masked feature prediction and U2G joint
-semantic/image flow matching. The first backbone is BAGEL; backbone-independent
-flow, attention, predictor and distributed utilities live in
-`src/umm/post_training/reciprocal/`, with native integration in `bagel/`.
-The complete BAGEL source is copied into
-`src/umm/post_training/reciprocal/BAGEL/`, following the ROSS layout. Native
-changes are made in that copy. The method's trainer, config loader, launcher,
-inference adapter and dependencies on application code all stay inside
-`reciprocal/`; it does not import another backbone, SFT method or TorchUMM core.
-TorchUMM retains only the outer routing/registration integration.
+semantic/image flow matching by modifying BAGEL directly. There is one BAGEL
+implementation, under `src/umm/post_training/reciprocal/BAGEL/`:
+
+- `modeling/bagel/bagel.py`: the native `Bagel` class owns heads and task forwards.
+- `modeling/bagel/qwen2_navit.py`: native decoder-loop feature capture.
+- `train/pretrain_unified_navit.py`: the active reciprocal training loop.
+- `data/dataset_base.py` / `data/data_utils.py`: data and sequence packing.
+- `inferencer.py` / `gen.py`: joint denoising, VQA and the inference CLI.
+
+The parallel lowercase `bagel/` wrapper and `ReciprocalBagel` subclass are
+removed. Only reusable method components (predictor, flow, masks, configuration,
+distributed utilities and dispatch) live outside `BAGEL/`.
 
 For migration, copy `reciprocal/` as a whole and follow its
-[standalone README](../src/umm/post_training/reciprocal/README.md). It includes
-recipes under `configs/` and direct `bagel/train.py` / `bagel/infer.py` entry
-points. Python/CUDA packages, model weights and datasets remain external inputs.
+[standalone README](../src/umm/post_training/reciprocal/README.md). BAGEL recipes
+are under `BAGEL/configs/`; runtime application code does not depend on TorchUMM
+or another BAGEL source tree. Dependencies, weights and data are external inputs.
 
 ## Training contract
 
@@ -114,7 +117,7 @@ is borrowed from SFD; no SemVAE or REPA term is introduced.
 Use the native BAGEL dependency versions. A tested combination is Python 3.11,
 PyTorch 2.5.1/CUDA 12.4, torchvision 0.20.1, transformers 4.49.0,
 FlashAttention 2.7.4.post1 and accelerate 1.2.1. Install the extra requirements
-from `src/umm/post_training/reciprocal/bagel/requirements.txt`; FlashAttention
+from `src/umm/post_training/reciprocal/BAGEL/requirements.txt`; FlashAttention
 must match the installed torch, CUDA and C++ ABI.
 
 Download `ByteDance-Seed/BAGEL-7B-MoT` into
@@ -125,7 +128,7 @@ Download and unpack the [official BAGEL examples](https://lf3-static.bytednsdoc.
 under `output/reciprocal/`, then convert the T2I examples:
 
 ```bash
-PYTHONPATH=src python -m umm.post_training.reciprocal.bagel.prepare_example \
+PYTHONPATH=src python -m umm.post_training.reciprocal.BAGEL.data.prepare_example \
   --source output/reciprocal/bagel_example/t2i \
   --output output/reciprocal/data
 ```
@@ -217,11 +220,11 @@ seed also advance the adapter's seed.
 ```bash
 PYTHONPATH=src python -m pytest \
   src/umm/post_training/reciprocal/test_core.py \
-  src/umm/post_training/reciprocal/bagel/test_model.py \
-  src/umm/post_training/reciprocal/bagel/test_portability.py -q
+  src/umm/post_training/reciprocal/BAGEL/test_reciprocal.py \
+  src/umm/post_training/reciprocal/BAGEL/test_portability.py -q
 
 PYTHONPATH=src torchrun --standalone --nproc_per_node=4 -m \
-  umm.post_training.reciprocal.bagel.smoke_distributed \
+  umm.post_training.reciprocal.BAGEL.train.smoke_distributed \
   --backend flex --output output/reciprocal/smoke-flex
 ```
 
@@ -233,7 +236,7 @@ activation recomputation and a sharded checkpoint round trip. It checks
 implementation behavior; it does not establish a quality improvement from
 post-training.
 
-Validation on the four-A6000 machine (2026-12-07): 22 unit/native-CUDA/relocation tests
+Validation on the four-A6000 machine (2026-12-07): 23 unit/native-CUDA/relocation tests
 passed. A small native BAGEL with the official tokenizer, VAE and example data
 completed the actual CLI training pipeline, saved after two steps, resumed at
 step three, and loaded for generation and VQA inference. The same checkpoint
@@ -249,8 +252,13 @@ parameters (28 decoder layers; 14,658,519,904 total parameters including the
 new heads). Full-size GPU training was not run because another process occupied
 the four validation GPUs. See `output/reciprocal/full-weight-check.txt`.
 
-After bundling BAGEL locally, the complete `reciprocal/` directory was copied
-outside TorchUMM and every `umm` import was explicitly blocked. Four-GPU
-standalone training and standalone inference from a pre-existing checkpoint
-passed in that copy. Runtime provenance checks confirm that the native
-`modeling`, `data`, and `inferencer` modules come from the copied directory.
+After integrating the method directly into BAGEL, the complete `reciprocal/`
+directory was copied outside TorchUMM and every `umm` import was explicitly
+blocked. Four-GPU standalone training and standalone inference from a
+pre-existing checkpoint passed in that copy. Tests also assert that the task
+forwards belong to the native `Bagel` class and that no parallel lowercase
+`bagel/` directory exists.
+After this source integration, four-GPU restoration from an existing checkpoint
+reproduced the same losses and gradient norm at the resumed step. Standalone
+generation from that checkpoint reproduced the pre-refactor output pixel for
+pixel, and the standalone VQA entry point also completed successfully.

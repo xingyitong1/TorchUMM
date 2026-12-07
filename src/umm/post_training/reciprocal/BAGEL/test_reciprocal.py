@@ -7,10 +7,7 @@ import torch
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="Native BAGEL uses CUDA FlashAttention")
 
-from .native import add_bagel_path
-add_bagel_path()
-from modeling.bagel import BagelConfig, Qwen2Config, Qwen2ForCausalLM, SiglipVisionConfig, SiglipVisionModel
-from .model import ReciprocalBagel
+from .modeling.bagel import Bagel, BagelConfig, Qwen2Config, Qwen2ForCausalLM, SiglipVisionConfig, SiglipVisionModel
 from ..config import MethodConfig
 
 
@@ -26,7 +23,7 @@ def tiny_model(device="cuda", backend="sdpa"):
                          max_latent_size=4, vit_max_num_patch_per_side=4)
     method = MethodConfig(target_layers=(0, 1, 2), predictor_width=48, predictor_depth=2,
                            predictor_heads=3, mask_ratio=0.5, attention_backend=backend)
-    model = ReciprocalBagel(language, SiglipVisionModel(vit), config, method,
+    model = Bagel(language, SiglipVisionModel(vit), config, method,
                             dict(bos_token_id=1, eos_token_id=2, start_of_image=3, end_of_image=4))
     model.vit_model.vision_model.embeddings.convert_conv2d_to_linear(vit)
     # A pretrained generation head is nonzero; don't let fresh zero initialization
@@ -37,7 +34,7 @@ def tiny_model(device="cuda", backend="sdpa"):
 
 
 def toy_batch(device="cuda", count=2):
-    from .data import position_ids
+    from .data.dataset_base import position_ids
     sg, zg = [(2, 3), (2, 2)][:count], [(2, 2), (1, 3)][:count]
     return dict(vit_grids=sg, latent_grids=zg,
                  vit_patches=[torch.randn(h * w, 588, device=device) for h, w in sg],
@@ -53,6 +50,18 @@ def loss_sum(losses):
 
 def grad_sum(module):
     return sum(p.grad.abs().sum().item() for p in module.parameters() if p.grad is not None)
+
+
+def test_method_is_implemented_in_native_bagel_class():
+    import inspect
+    from pathlib import Path
+    from transformers.modeling_utils import PreTrainedModel
+    model = tiny_model()
+    assert type(model) is Bagel
+    assert Bagel.__bases__ == (PreTrainedModel,)
+    native_file = Path(__file__).parent / "modeling" / "bagel" / "bagel.py"
+    for method in (Bagel.forward, Bagel.g2u_loss, Bagel.generation_loss):
+        assert Path(inspect.getfile(method)).resolve() == native_file.resolve()
 
 
 def test_branch_freezing_teacher_stop_gradient_and_masked_input():
@@ -112,7 +121,7 @@ def test_normal_vqa_encodes_complete_images_and_supervises_answers():
 
 
 def test_native_cached_text_path_survives_packed_decoder_extension():
-    from modeling.bagel.qwen2_navit import NaiveCache
+    from .modeling.bagel.qwen2_navit import NaiveCache
     model = tiny_model().eval()
     class Tokenizer:
         def encode(self, text):

@@ -1,7 +1,7 @@
 """Native small-model FSDP/activation-checkpoint/checkpoint-resume integration.
 
 torchrun --standalone --nproc_per_node=4 -m \
-    umm.post_training.reciprocal.bagel.smoke_distributed --output output/reciprocal/smoke
+    umm.post_training.reciprocal.BAGEL.train.smoke_distributed --output output/reciprocal/smoke
 """
 
 import argparse
@@ -12,12 +12,9 @@ import torch
 import torch.distributed as dist
 from accelerate import init_empty_weights
 
-from .test_model import tiny_model, toy_batch
-from modeling.bagel.qwen2_navit import Qwen2MoTDecoderLayer
-from modeling.bagel.siglip_navit import SiglipEncoderLayer
-from ..predictor import PredictorBlock
-from ..distributed import wrap_fsdp, save_checkpoint, load_checkpoint
-from .train import backward_losses
+from ..test_reciprocal import tiny_model, toy_batch
+from .fsdp_utils import wrap_bagel, save_checkpoint, load_checkpoint
+from .pretrain_unified_navit import backward_losses
 
 
 def main():
@@ -33,7 +30,7 @@ def main():
     device = torch.device("cuda", local)
     with init_empty_weights() if rank else nullcontext():
         model = tiny_model(None, args.backend).float()
-    model = wrap_fsdp(model, (Qwen2MoTDecoderLayer, SiglipEncoderLayer, PredictorBlock), device)
+    model = wrap_bagel(model, device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda _: 1.)
     weights = dict(image=1., semantic=1., g2u=1., ce=1.)

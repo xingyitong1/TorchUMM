@@ -19,14 +19,14 @@ from PIL import Image
 import torch
 from accelerate import infer_auto_device_map, load_checkpoint_and_dispatch, init_empty_weights
 
-from data.transforms import ImageTransform
-from data.data_utils import pil_img2rgb, add_special_tokens
-from modeling.bagel import (
+from .data.transforms import ImageTransform
+from .data.data_utils import pil_img2rgb, add_special_tokens
+from .modeling.bagel import (
     BagelConfig, Bagel, Qwen2Config, Qwen2ForCausalLM, SiglipVisionConfig, SiglipVisionModel
 )
-from modeling.qwen2 import Qwen2Tokenizer
-from modeling.bagel.qwen2_navit import NaiveCache
-from modeling.autoencoder import load_ae
+from .modeling.qwen2 import Qwen2Tokenizer
+from .modeling.bagel.qwen2_navit import NaiveCache
+from .modeling.autoencoder import load_ae
 from safetensors.torch import load_file
 
 model_path = "../../../model_cache/bagel/models/BAGEL-7B-MoT"  # Download from https://huggingface.co/ByteDance-Seed/BAGEL-7B-MoT
@@ -119,7 +119,7 @@ model = load_checkpoint_and_dispatch(
 model = model.eval()
 print('Model loaded')
 
-from inferencer import InterleaveInferencer
+from .inferencer import InterleaveInferencer
 
 inferencer = InterleaveInferencer(
     model=model, 

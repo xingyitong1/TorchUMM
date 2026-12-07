@@ -1,27 +1,31 @@
 # Copyright 2025 Bytedance Ltd. and/or its affiliates.
 # SPDX-License-Identifier: Apache-2.0
 
-import copy
+from contextlib import nullcontext
 from typing import List, Tuple, Optional, Dict, Any
 
 import torch
 import torch.nn.functional as F
 from torch import nn
-from torch.nn.attention.flex_attention import create_block_mask
 from transformers.configuration_utils import PretrainedConfig
 from transformers.modeling_utils import PreTrainedModel
 
-from data.data_utils import (
-    create_sparse_mask, 
+from ...data.data_utils import (
     get_flattened_position_ids_extrapolate, 
     get_flattened_position_ids_interpolate,
     patchify, 
 )
 from .qwen2_navit import NaiveCache
 from .modeling_utils import MLPconnector, TimestepEmbedder, PositionEmbedding
-from modeling.cache_utils.taylorseer import cache_init
+from ..cache_utils.taylorseer import cache_init
 
 from tqdm import tqdm
+
+from ....config import MethodConfig
+from ....attention import block_causal_rule, packed_attention_mask
+from ....flow import JointSchedule, corrupt
+from ....predictor import MaskedPredictor, resize_teacher, visible_patch_indexes
+from ...data.data_utils import SequenceBuilder
 
 
 class BagelConfig(PretrainedConfig):
@@ -58,7 +62,7 @@ class Bagel(PreTrainedModel):
     config_class = BagelConfig
     base_model_prefix = 'bagel'
 
-    def __init__(self, language_model, vit_model, config: BagelConfig):
+    def __init__(self, language_model, vit_model, config: BagelConfig, method=None, special_tokens=None):
         super().__init__(config)    
         self.language_model = language_model
         self.hidden_size = config.llm_config.hidden_size
@@ -93,141 +97,180 @@ class Bagel(PreTrainedModel):
         self.config = config
         self._init_weights()
 
+        method = method or MethodConfig()
+        if config.llm_config.layer_module != "Qwen2MoTDecoderLayer":
+            raise ValueError("The BAGEL implementation requires Qwen2MoTDecoderLayer")
+        if config.llm_config.freeze_und:
+            raise ValueError("freeze_und must be False: VQA and G2U train the understanding path")
+        if max(method.target_layers) >= len(language_model.model.layers):
+            raise ValueError("A target layer is outside the BAGEL backbone")
+        self.method = method
+        self.special_tokens = special_tokens
+        self.schedule = JointSchedule(method.semantic_offset, method.timestep_shift)
+        self.semantic_time_embedder = TimestepEmbedder(self.hidden_size)
+        self.semantic_head = nn.Linear(self.hidden_size, self.hidden_size)
+        nn.init.zeros_(self.semantic_head.weight)
+        nn.init.zeros_(self.semantic_head.bias)
+        self.g2u_predictor = MaskedPredictor(
+            self.hidden_size, self.hidden_size * len(method.target_layers),
+            width=method.predictor_width, depth=method.predictor_depth, heads=method.predictor_heads,
+        )
+
     def _init_weights(self):
         if self.config.visual_gen:
             nn.init.constant_(self.llm2vae.weight, 0)
             nn.init.constant_(self.llm2vae.bias, 0)
 
-    def forward(
-        self,
-        sequence_length: int,
-        packed_text_ids: torch.LongTensor,
-        packed_text_indexes: torch.LongTensor,
-        sample_lens: List[int],
-        packed_position_ids: torch.LongTensor,
-        nested_attention_masks: List[torch.Tensor] = None,
-        split_lens: List[int] = None,
-        attn_modes: List[str] = None,
-        # for visual understanding
-        ce_loss_indexes: Optional[torch.BoolTensor] = None,
-        packed_label_ids: Optional[torch.LongTensor] = None,
-        packed_vit_tokens: Optional[torch.Tensor] = None,
-        packed_vit_token_indexes: Optional[torch.LongTensor] = None,
-        packed_vit_position_ids: Optional[torch.LongTensor] = None,
-        vit_token_seqlens: Optional[torch.IntTensor] = None,
-        # for visual generation
-        padded_latent: Optional[torch.Tensor] = None,
-        patchified_vae_latent_shapes: Optional[List[Tuple[int, int]]] = None,
-        packed_latent_position_ids: Optional[torch.LongTensor] = None,
-        packed_vae_token_indexes: Optional[torch.LongTensor] = None,
-        packed_timesteps: Optional[torch.LongTensor] = None,
-        mse_loss_indexes: Optional[torch.BoolTensor] = None,
-    ) -> torch.Tensor:
-        """
-        Args:
-            sequence_length: length of sequence.
-            packed_text_ids: 1-D int tensor, packed text token ids.
-            packed_text_indexes: 1-D int tensor, packed text token indexes in sequence.
-            sample_lens: A list of N ints, length of each sample in packed_sequence.
-            nested_attention_masks: A list of N 2-D float tensor,  where 0.0 means attention and 
-                -inf means ignore.
-            packed_position_ids: packed 1-D positions, an image has only one global position shared
-                by all latent tokens.
-
-            packed_vit_tokens: packed patchified image tokens for vit model.
-            packed_vit_position_ids: 1-D int tensor, the position of each token for vit model.
-            packed_vit_token_indexes: 1-D int tensor, packed vit token indexes in sequence.
-            vit_token_seqlens: 1-D int tensor, the length of each image tokens for vit model.
-            packed_label_ids: 1-D int tensor, packed label token ids.
-            ce_loss_indexes: 1-D bool tensor, where to compute ce loss.
-
-            padded_latent: padded latent from VAE encoder.
-            patchified_vae_latent_shapes: A list of (h, w) tuples, patchfied latent shapes of each image.
-            packed_latent_position_ids: 1-D int tensor, the position of each token for latent.
-            packed_vae_token_indexes: 1-D int tensor, padded image token indexes in sequence.
-            packed_timesteps: 1-D float tensor, flow timesteps. 0 indicates use clean image.
-            mse_loss_indexes: 1-D bool tensor, where to compute mse loss.
-        """
-        packed_text_embedding = self.language_model.model.embed_tokens(packed_text_ids)
-        packed_sequence = packed_text_embedding.new_zeros(size=(sequence_length, self.hidden_size))
-        packed_sequence[packed_text_indexes] = packed_text_embedding
-
-        if nested_attention_masks is None:
-            sparse_mask = create_sparse_mask(sample_lens, split_lens, attn_modes, packed_text_embedding.device)
-            seqlen = sum(sample_lens)
-            block_mask = create_block_mask(
-                sparse_mask, B=1, H=self.num_heads, Q_LEN=seqlen, KV_LEN=seqlen, 
-                device=packed_text_embedding.device, BLOCK_SIZE=128, _compile=True
+    def encode_visual(self, patches, positions, *, freeze=False):
+        lengths = [len(x) for x in patches]
+        device = patches[0].device
+        cu = F.pad(torch.tensor(lengths, device=device, dtype=torch.int32).cumsum(0), (1, 0)).int()
+        # Branch-local stop-gradient: never change requires_grad or freeze flags
+        # between forwards (FSDP and activation recomputation must see stable state).
+        with torch.no_grad() if freeze else nullcontext():
+            h = self.vit_model(
+                packed_pixel_values=torch.cat(patches),
+                packed_flattened_position_ids=torch.cat(positions),
+                cu_seqlens=cu, max_seqlen=max(lengths),
             )
-            attention_mask = block_mask
+            h = self.connector(h)
+        return list(h.split(lengths))
+
+    def backbone(self, packed, *, capture_indexes=None, source_grids=None, target_grids=None):
+        x = packed["packed_sequence"]
+        if torch.is_autocast_enabled("cuda"):
+            x = x.to(torch.get_autocast_dtype("cuda"))
+        lengths, splits, modes = packed["sample_lens"], packed["split_lens"], packed["modes"]
+        if self.method.attention_backend == "flex":
+            # BAGEL's attention pads Q/K/V to sum(sample_lens) internally. Keep
+            # its tile-aligned contract; the padding is an isolated document.
+            padding = (-len(x)) % 128
+            if padding:
+                lengths, splits, modes = lengths + [padding], splits + [padding], modes + ["causal"]
+            mask = packed_attention_mask(lengths, splits, modes, device=x.device)
         else:
-            attention_mask = nested_attention_masks
-
-        if self.config.visual_und:
-            cu_seqlens = torch.nn.functional.pad(torch.cumsum(vit_token_seqlens, dim=0), (1, 0))
-            cu_seqlens = cu_seqlens.to(torch.int32)
-            max_seqlen = torch.max(vit_token_seqlens).item()
-            packed_vit_token_embed = self.vit_model(
-                packed_pixel_values=packed_vit_tokens, 
-                packed_flattened_position_ids=packed_vit_position_ids,
-                cu_seqlens=cu_seqlens,
-                max_seqlen=max_seqlen,
-            )
-            packed_vit_token_embed = self.connector(packed_vit_token_embed)
-            vit_token_pos_emb = self.vit_pos_embed(packed_vit_position_ids)
-            packed_vit_token_embed = packed_vit_token_embed + vit_token_pos_emb
-            packed_sequence[packed_vit_token_indexes] = packed_vit_token_embed
-
-        if self.config.visual_gen:
-            p = self.latent_patch_size
-            packed_latent = []
-            for latent, (h, w) in zip(padded_latent, patchified_vae_latent_shapes):
-                latent = latent[:, :h * p, :w * p].reshape(self.latent_channel, h, p, w, p)
-                latent = torch.einsum("chpwq->hwpqc", latent).reshape(-1, p * p * self.latent_channel)
-                packed_latent.append(latent)
-            packed_latent_clean = torch.cat(packed_latent, dim=0)
-
-            noise = torch.randn_like(packed_latent_clean)
-            packed_timesteps = torch.sigmoid(packed_timesteps)
-            packed_timesteps = self.timestep_shift * packed_timesteps / (1 + (self.timestep_shift - 1) * packed_timesteps)
-            packed_latent = (1 - packed_timesteps[:, None]) * packed_latent_clean + packed_timesteps[:, None] * noise
-            packed_timestep_embeds = self.time_embedder(packed_timesteps)
-            latent_token_pos_emb = self.latent_pos_embed(packed_latent_position_ids)
-            packed_latent = self.vae2llm(packed_latent) + packed_timestep_embeds + latent_token_pos_emb
-            packed_sequence[packed_vae_token_indexes] = packed_latent
-
-        extra_inputs = {}
-        if self.use_moe:
-            packed_und_token_indexes = packed_text_indexes
-            if packed_vit_token_indexes is not None:
-                packed_und_token_indexes=torch.cat([packed_text_indexes, packed_vit_token_indexes], dim=0)
-            extra_inputs.update(
-                packed_und_token_indexes=packed_und_token_indexes,
-                packed_gen_token_indexes=packed_vae_token_indexes,
-            )
-
-        last_hidden_state = self.language_model(
-            packed_sequence=packed_sequence,
-            sample_lens=sample_lens,
-            attention_mask=attention_mask,
-            packed_position_ids=packed_position_ids,
-            **extra_inputs,
+            rule = block_causal_rule(lengths, splits, modes, device=x.device)
+            ix = torch.arange(len(x), device=x.device)
+            allowed = rule(0, 0, ix[:, None], ix[None, :])
+            dense = torch.zeros_like(allowed, dtype=x.dtype).masked_fill(~allowed, -torch.inf)
+            mask, start = [], 0
+            for n in lengths:
+                # BAGEL selects memory-efficient SDPA, which requires an
+                # aligned bias row stride even for ragged sample lengths.
+                per_sample = dense[start:start + n, start:start + n].contiguous()
+                mask.append(F.pad(per_sample, (0, (-n) % 8))[:, :n])
+                start += n
+        capture = capture_indexes is not None
+        result = self.language_model.model.forward_train(
+            packed_sequence=x, sample_lens=lengths, attention_mask=mask,
+            packed_position_ids=packed["packed_position_ids"],
+            packed_und_token_indexes=packed["packed_und_token_indexes"],
+            packed_gen_token_indexes=packed["packed_gen_token_indexes"],
+            capture_layer_indices=self.method.target_layers if capture else (),
+            capture_token_indexes=torch.cat(capture_indexes) if capture else None,
         )
+        if not capture:
+            return result, None
+        output, states = result
+        sizes = [len(indexes) for indexes in capture_indexes]
+        targets = {
+            layer: [resize_teacher(state, src, dst) for state, src, dst in
+                    zip(states[layer].split(sizes), source_grids, target_grids)]
+            for layer in self.method.target_layers
+        }
+        targets = [torch.cat([targets[layer][j] for layer in self.method.target_layers], -1)
+                   for j in range(len(capture_indexes))]
+        return output, targets
 
-        mse = None
-        if self.config.visual_gen:
-            packed_mse_preds = self.llm2vae(last_hidden_state[mse_loss_indexes])
-            target = noise - packed_latent_clean # NOTE: v_t=dx_t/dt=x_1-x_0, pointing from data to noise
-            has_mse = packed_timesteps > 0
-            mse = (packed_mse_preds - target[has_mse]) ** 2
+    def joint_velocity(self, batch, semantic, image, semantic_times, image_times, *, capture=False):
+        device = semantic[0].device
+        builder = SequenceBuilder(device, self.special_tokens)
+        embed = self.language_model.model.embed_tokens
+        sem_indexes, image_indexes = [], []
+        # One call per module per rank, independent of each rank's image count.
+        st = self.semantic_time_embedder(semantic_times)
+        zt = self.time_embedder(image_times)
+        sem_pos = self.vit_pos_embed(torch.cat(batch["vit_positions"])).split([len(x) for x in semantic])
+        image_pos = self.latent_pos_embed(torch.cat(batch["latent_positions"])).split([len(x) for x in image])
+        image_input = self.vae2llm(torch.cat(image)).split([len(x) for x in image])
+        for j, (s, z, caption) in enumerate(zip(semantic, image_input, batch["captions"])):
+            builder.text(caption, embed)
+            sem_indexes.append(builder.image(s + st[j] + sem_pos[j], embed, generation=True))
+            image_indexes.append(builder.image(z + zt[j] + image_pos[j], embed, generation=True))
+            builder.end_sample()
+        hidden, targets = self.backbone(
+            builder.finish(), capture_indexes=image_indexes if capture else None,
+            source_grids=batch["latent_grids"], target_grids=batch["vit_grids"],
+        )
+        vs = self.semantic_head(hidden[torch.cat(sem_indexes)]).split([len(x) for x in semantic])
+        vz = self.llm2vae(hidden[torch.cat(image_indexes)]).split([len(x) for x in image])
+        return vs, vz, targets
 
-        ce = None
-        if ce_loss_indexes is not None:
-            packed_ce_preds = self.language_model.lm_head(last_hidden_state[ce_loss_indexes])
-            ce = F.cross_entropy(packed_ce_preds, packed_label_ids, reduction="none")
+    def generation_loss(self, batch):
+        clean = self.encode_visual(batch["vit_patches"], batch["vit_positions"], freeze=self.method.freeze_generation_encoder)
+        ts, tz = self.schedule.sample(len(clean), device=clean[0].device, distribution=self.method.time_distribution)
+        sem_pairs = [corrupt(x, t) for x, t in zip(clean, ts)]
+        image_pairs = [corrupt(x, t) for x, t in zip(batch["latents"], tz)]
+        vs, vz, targets = self.joint_velocity(
+            batch, [p[0] for p in sem_pairs], [p[0] for p in image_pairs], ts, tz,
+            capture=self.method.g2u_loss_weight > 0,
+        )
+        def velocity_loss(predictions, pairs):
+            # Detach the regression target even when encoder training is ablated on.
+            error = (torch.cat(predictions).float() - torch.cat([p[1] for p in pairs]).detach().float()).square().mean(-1)
+            return error.sum(), error.numel()
+        times = torch.stack([ts, tz], -1) if self.method.semantic_offset else tz
+        return {"semantic": velocity_loss(vs, sem_pairs), "image": velocity_loss(vz, image_pairs)}, {"targets": targets, "times": times.detach()}
 
-        return dict(mse=mse, ce=ce)
+    def g2u_loss(self, batch, teacher):
+        keep = [visible_patch_indexes(len(x), self.method.mask_ratio, x.device) for x in batch["vit_patches"]]
+        patches = [x[k] for x, k in zip(batch["vit_patches"], keep)]
+        positions = [x[k] for x, k in zip(batch["vit_positions"], keep)]
+        visible = self.encode_visual(patches, positions)
+        pos = self.vit_pos_embed(torch.cat(positions)).split([len(x) for x in visible])
+        builder = SequenceBuilder(visible[0].device, self.special_tokens)
+        indexes = []
+        for x, p in zip(visible, pos):
+            indexes.append(builder.image(x + p, self.language_model.model.embed_tokens, generation=False))
+            builder.end_sample()
+        h, _ = self.backbone(builder.finish())
+        predictions, masked = self.g2u_predictor(
+            [h[i] for i in indexes], keep, batch["vit_grids"], teacher["times"],
+            backend=self.method.attention_backend,
+        )
+        target = torch.cat(teacher["targets"])[masked].detach()
+        error = F.smooth_l1_loss(predictions.float(), target.float(), reduction="none", beta=1).mean(-1)
+        return {"g2u": (error.sum(), error.numel())}, None
 
+    def understanding_loss(self, batch):
+        visible = self.encode_visual(batch["vit_patches"], batch["vit_positions"])
+        pos = self.vit_pos_embed(torch.cat(batch["vit_positions"])).split([len(x) for x in visible])
+        builder = SequenceBuilder(visible[0].device, self.special_tokens)
+        embed = self.language_model.model.embed_tokens
+        cursor = 0
+        for count, turns in zip(batch["image_counts"], batch["turns"]):
+            for _ in range(count):
+                builder.image(visible[cursor] + pos[cursor], embed, generation=False)
+                cursor += 1
+            for ids, supervise in turns:
+                builder.text(ids, embed, supervise=supervise)
+            builder.end_sample()
+        packed = builder.finish()
+        h, _ = self.backbone(packed)
+        logits = self.language_model.lm_head(h[packed["ce_indexes"]])
+        loss = F.cross_entropy(logits.float(), packed["labels"], reduction="sum")
+        return {"ce": (loss, len(packed["labels"]))}, None
+
+    def forward(self, task, batch, teacher=None):
+        if task == "generation":
+            return self.generation_loss(batch)
+        if task == "g2u":
+            return self.g2u_loss(batch, teacher)
+        if task == "understanding":
+            return self.understanding_loss(batch)
+        if task == "velocity":
+            return self.joint_velocity(batch, **teacher)
+        raise ValueError(f"Unknown reciprocal task: {task}")
 
     def prepare_prompts(self, curr_kvlens, curr_rope, prompts, tokenizer, new_token_ids):
         packed_text_ids = list()

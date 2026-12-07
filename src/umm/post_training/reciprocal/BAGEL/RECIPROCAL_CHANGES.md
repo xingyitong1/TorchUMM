@@ -1,23 +1,23 @@
-# Local BAGEL source for reciprocal post-training
+# Reciprocal changes in BAGEL source
 
-This is a physical copy of TorchUMM's BAGEL source snapshot, including its
-original `modeling`, `data`, `train`, inference code, resources and license
-notices. It is not a symlink or a runtime import from another backbone/method.
-Changes for this method belong in this local copy.
+The method is integrated directly into `Bagel` in
+`modeling/bagel/bagel.py`: semantic denoising and masked prediction heads are
+initialized there; `forward` dispatches generation, G2U, full-image VQA and
+velocity prediction. The previous standalone `ReciprocalBagel(Bagel)` class
+and parallel `reciprocal/bagel/` directory have been removed.
 
-`modeling/bagel/qwen2_navit.py` changes `PackedAttentionMoT.forward` and
-`Qwen2MoTDecoderLayer.forward` to dispatch by the input form when explicitly
-provided: `packed_sequence` selects the packed path, while
-`packed_query_sequence` selects cached decoding. This permits joint denoising
-with the model in eval mode and preserves native cached VQA inference. The
-parameter names and checkpoint layout are unchanged.
+`Qwen2Model.forward_train` in `modeling/bagel/qwen2_navit.py` captures the
+requested stopped VAE-token states inside its native layer loop. MoT layers
+select packed versus cached computation from their input form, allowing packed
+joint denoising in eval mode while retaining cached text decoding.
 
-`gen.py` forwards to the local reciprocal inference CLI rather than importing
-TorchUMM's external BAGEL adapter. The legacy dataset registry uses
-`BAGEL_EXAMPLE_DATA` (default: `data/bagel_example` inside this copy), replacing
-the source snapshot's machine-specific paths to other projects.
+`train/pretrain_unified_navit.py` is now the reciprocal trainer, not an unused
+original trainer. `train/fsdp_utils.py` owns the BAGEL block policy and uses
+shared checkpoint utilities. `data/dataset_base.py` provides the paired image
+and VQA data; native `data_utils.py` contains the sequence builder.
 
-The reciprocal trainer and additional heads are in the adjacent `../bagel/`
-directory; shared method utilities are in `../`. All of them travel with the
-enclosing `reciprocal/` directory. The original `train/` scripts remain upstream
-reference implementations; use `../bagel/train.py` for G2U/U2G training.
+`inferencer.py` owns joint sampling and VQA, and `gen.py` is the inference CLI.
+The active model, trainer and inferencer use package-relative imports, so another architecture's
+`modeling` or `data` package cannot be picked up accidentally. No runtime source
+resolver or external BAGEL dependency remains. Native parameter names, including
+new reciprocal heads, are preserved for checkpoint compatibility.

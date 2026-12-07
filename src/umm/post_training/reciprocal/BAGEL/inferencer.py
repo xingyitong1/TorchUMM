@@ -1,313 +1,123 @@
 # Copyright 2025 Bytedance Ltd. and/or its affiliates.
 # SPDX-License-Identifier: Apache-2.0
 
-from copy import deepcopy
-from typing import List, Dict, Optional, Union, Any
+"""BAGEL joint denoising and complete-image VQA inference."""
 
-from PIL import Image
+import json
+import os
+from pathlib import Path
+
 import torch
+import torch.distributed.checkpoint as dcp
+from PIL import Image
 
-from data.data_utils import pil_img2rgb
-from modeling.bagel.qwen2_navit import NaiveCache
-
+from ..config import MethodConfig
+from ..flow import JointSchedule, sample_joint
+from .modeling.loading import build_model
+from .data.dataset_base import image_tensor, position_ids
 
 
 VLM_THINK_SYSTEM_PROMPT = '''You should first think about the reasoning process in the mind and then provide the user with the answer. 
 The reasoning process is enclosed within <think> </think> tags, i.e. <think> reasoning process here </think> answer here'''
 
-GEN_THINK_SYSTEM_PROMPT = '''You should first think about the planning process in the mind and then generate the image. 
-The planning process is enclosed within <think> </think> tags, i.e. <think> planning process here </think> image here'''
+
+@torch.no_grad()
+def generate(model, vae, tokenizer, prompt, *, height=512, width=512, vit_edge=448,
+             steps=50, cfg_scale=4.0, solver="euler", seed=42, timestep_shift=None):
+    device = next(model.parameters()).device
+    stride = model.latent_downsample
+    if height % stride or width % stride or min(height, width) < stride:
+        raise ValueError(f"Image dimensions must be positive multiples of {stride}")
+    zg = height // stride, width // stride
+    sg = tuple(max(1, round(n / max(height, width) * vit_edge / model.vit_patch_size)) for n in (height, width))
+    generator = torch.Generator(device=device).manual_seed(seed)
+    semantic = torch.randn(sg[0] * sg[1], model.hidden_size, generator=generator, device=device)
+    latent = torch.randn(zg[0] * zg[1], model.patch_latent_dim, generator=generator, device=device)
+    captions = [tokenizer.encode(prompt, add_special_tokens=False)]
+    if cfg_scale != 1:
+        captions.append([])
+    count = len(captions)
+    batch = dict(captions=captions, vit_grids=[sg] * count, latent_grids=[zg] * count,
+                 vit_positions=[position_ids(sg, model.vit_max_num_patch_per_side).to(device)] * count,
+                 latent_positions=[position_ids(zg, model.max_latent_size).to(device)] * count)
+
+    def velocity(s, z, ts, tz):
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            vs, vz, _ = model.joint_velocity(batch, [s] * count, [z] * count, ts.expand(count), tz.expand(count))
+        if count == 1:
+            return vs[0].float(), vz[0].float()
+        return (vs[1].float() + cfg_scale * (vs[0].float() - vs[1].float()),
+                vz[1].float() + cfg_scale * (vz[0].float() - vz[1].float()))
+
+    shift = model.method.timestep_shift if timestep_shift is None else timestep_shift
+    schedule = JointSchedule(model.method.semantic_offset, shift)
+    _, latent = sample_joint(velocity, semantic, latent, schedule, steps=steps, solver=solver)
+    p, c = model.latent_patch_size, model.latent_channel
+    latent = latent.reshape(*zg, p, p, c).permute(4, 0, 2, 1, 3).reshape(1, c, zg[0] * p, zg[1] * p)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        pixels = vae.decode(latent)
+    array = ((pixels[0].float().clamp(-1, 1) + 1) * 127.5).round().byte().permute(1, 2, 0).cpu().numpy()
+    return Image.fromarray(array)
 
 
 class InterleaveInferencer:
-    def __init__(self, model, vae_model, tokenizer, vae_transform, vit_transform, new_token_ids):
-        self.model = model
-        self.vae_model = vae_model
-        self.tokenizer = tokenizer
-        self.vae_transform = vae_transform
-        self.vit_transform = vit_transform
-        self.new_token_ids = new_token_ids
-        
-    def init_gen_context(self): 
-        gen_context = {
-            'kv_lens': [0],
-            'ropes': [0],
-            'past_key_values': NaiveCache(self.model.config.llm_config.num_hidden_layers),
-        }
-        return gen_context
+    name = "bagel_reciprocal"
 
-    @torch.no_grad()
-    def update_context_text(self, text, gen_context):
-        # used for interleave data, currently only support 1 data inference, 
+    def load(self, cfg):
+        checkpoint = Path(cfg["checkpoint_path"])
+        if not (checkpoint / "complete.json").exists():
+            raise ValueError(f"Checkpoint is not complete: {checkpoint}")
+        saved = json.loads((checkpoint / "config.json").read_text())
+        method = MethodConfig(**saved.get("method", {}))
+        self.model, self.vae, self.tokenizer = build_model(cfg.get("model_path", saved["model_path"]), method, dtype=torch.bfloat16)
+        state = {"model": self.model.state_dict()}
+        # Evaluation workers may own independent process groups; each loads a
+        # complete inference model without cross-worker collectives.
+        dcp.load_state_dict(state, storage_reader=dcp.FileSystemReader(checkpoint / "shards"), no_dist=True)
+        self.model.load_state_dict(state["model"], strict=True)
+        del state
+        self.device = torch.device(cfg.get("device", f"cuda:{os.environ.get('LOCAL_RANK', 0)}"))
+        torch.cuda.set_device(self.device)
+        self.model.to(self.device).eval()
+        self.vae.to(self.device).eval()
+        self.vit_edge = saved.get("data", {}).get("vit_edge", 448)
+        self.seed = cfg.get("seed", 42)
+        self.sample_index = 0
+        self.defaults = cfg.get("generation_cfg", {})
+        self.understanding_defaults = cfg.get("understanding_cfg", {})
 
-        past_key_values = gen_context['past_key_values']
-        kv_lens = gen_context['kv_lens']
-        ropes = gen_context['ropes']
-        generation_input, kv_lens, ropes = self.model.prepare_prompts(
-            curr_kvlens=kv_lens,
-            curr_rope=ropes, 
-            prompts=[text],
-            tokenizer=self.tokenizer, 
-            new_token_ids=self.new_token_ids,
-        )
+    def generation(self, prompt, output_path=None, generation_cfg=None):
+        cfg = {**self.defaults, **(generation_cfg or {})}
+        seed = cfg.get("seed", self.seed + self.sample_index)
+        self.sample_index += 1
+        height, width = cfg.get("image_shapes", (cfg.get("height", 512), cfg.get("width", 512)))
+        image = generate(self.model, self.vae, self.tokenizer, prompt, height=height, width=width,
+                         vit_edge=self.vit_edge, steps=cfg.get("num_timesteps", 50),
+                         cfg_scale=cfg.get("cfg_text_scale", 4.0), solver=cfg.get("solver", "euler"),
+                         seed=seed, timestep_shift=cfg.get("timestep_shift"))
+        if output_path:
+            Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+            image.save(output_path)
+        return {"image": image}
 
-        past_key_values = self.model.forward_cache_update_text(past_key_values, **generation_input)        
-        gen_context['kv_lens'] = kv_lens
-        gen_context['ropes'] = ropes
-        gen_context['past_key_values'] = past_key_values
-        
-        return gen_context
-
-    @torch.no_grad()
-    def update_context_image(self, image, gen_context, vae=True, vit=True):
-        # used for interleave data, currently only support 1 data inference, 
-
-        assert vae or vit
-        past_key_values = gen_context['past_key_values']
-        kv_lens = gen_context['kv_lens']
-        ropes =  gen_context['ropes']
-
-        if vae:
-            ## update vae
-            generation_input, kv_lens, ropes = self.model.prepare_vae_images(
-                curr_kvlens=kv_lens,
-                curr_rope=ropes, 
-                images=[image],
-                transforms=self.vae_transform, 
-                new_token_ids=self.new_token_ids,
+    def understanding(self, prompt=None, images=None, videos=None, understanding_cfg=None):
+        options = {**self.understanding_defaults, **(understanding_cfg or {})}
+        if videos:
+            raise NotImplementedError("The reciprocal adapter currently handles image understanding")
+        image_list = []
+        for path in images or []:
+            with Image.open(path) as image:
+                image_list.append(image.convert("RGB"))
+        if options.get("think", False):
+            prompt = VLM_THINK_SYSTEM_PROMPT + "\n" + (prompt or "")
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            text = self.model.chat(
+                self.tokenizer, self.model.special_tokens,
+                lambda image: image_tensor(image, self.vit_edge, self.model.vit_patch_size),
+                image_list, prompt or "", max_length=options.get("max_think_token_n", 1000),
+                do_sample=options.get("do_sample", False), temperature=options.get("text_temperature", 0.3),
             )
-            past_key_values = self.model.forward_cache_update_vae(self.vae_model, past_key_values, **generation_input)
-        
-        if vit:
-            ## update vit
-            generation_input, kv_lens, ropes = self.model.prepare_vit_images(
-                curr_kvlens=kv_lens,
-                curr_rope=ropes, 
-                images=[image],
-                transforms=self.vit_transform, 
-                new_token_ids=self.new_token_ids,
-            )
-            past_key_values = self.model.forward_cache_update_vit(past_key_values, **generation_input)
+        return {"text": text}
 
-        gen_context['kv_lens'] = kv_lens
-        gen_context['ropes'] = ropes
-        gen_context['past_key_values'] = past_key_values
-        
-        return gen_context
-
-    @torch.no_grad()
-    def gen_image(
-        self, 
-        image_shape, 
-        gen_context, 
-        cfg_text_scale=4.0,
-        cfg_img_scale=1.5,
-
-        cfg_text_precontext=None, 
-        cfg_img_precontext=None, 
-        cfg_interval=(0.4, 1.0),
-        cfg_renorm_min=0.0,
-        cfg_renorm_type="global",
-        
-        num_timesteps=50, 
-        timestep_shift=3.0,
-        enable_taylorseer=False,
-    ):
-        # print(cfg_renorm_type)
-        past_key_values = gen_context['past_key_values']
-        kv_lens = gen_context['kv_lens']
-        ropes = gen_context['ropes']
-        generation_input = self.model.prepare_vae_latent(
-            curr_kvlens=kv_lens,
-            curr_rope=ropes, 
-            image_sizes=[image_shape], 
-            new_token_ids=self.new_token_ids,
-        ) 
-        
-        # text cfg
-        cfg_text_past_key_values = cfg_text_precontext['past_key_values']
-        kv_lens_cfg = cfg_text_precontext['kv_lens']
-        ropes_cfg = cfg_text_precontext['ropes']
-        generation_input_cfg_text = self.model.prepare_vae_latent_cfg(
-            curr_kvlens=kv_lens_cfg,
-            curr_rope=ropes_cfg, 
-            image_sizes=[image_shape], 
-        )
-
-        # img cfg
-        cfg_img_past_key_values = cfg_img_precontext['past_key_values']
-        kv_lens_cfg = cfg_img_precontext['kv_lens']
-        ropes_cfg = cfg_img_precontext['ropes']
-        generation_input_cfg_img = self.model.prepare_vae_latent_cfg(
-            curr_kvlens=kv_lens_cfg,
-            curr_rope=ropes_cfg, 
-            image_sizes=[image_shape], 
-        )
-
-        unpacked_latent = self.model.generate_image(
-            past_key_values=past_key_values,
-            cfg_text_past_key_values=cfg_text_past_key_values,
-            cfg_img_past_key_values=cfg_img_past_key_values,
-            num_timesteps=num_timesteps,
-            cfg_text_scale=cfg_text_scale,
-            cfg_img_scale=cfg_img_scale,
-            cfg_interval=cfg_interval,
-            cfg_renorm_min=cfg_renorm_min,
-            cfg_renorm_type=cfg_renorm_type,
-            timestep_shift=timestep_shift,
-            **generation_input,
-            cfg_text_packed_position_ids=generation_input_cfg_text['cfg_packed_position_ids'],
-            cfg_text_packed_query_indexes=generation_input_cfg_text['cfg_packed_query_indexes'],
-            cfg_text_key_values_lens=generation_input_cfg_text['cfg_key_values_lens'],
-            cfg_text_packed_key_value_indexes=generation_input_cfg_text['cfg_packed_key_value_indexes'],
-            cfg_img_packed_position_ids=generation_input_cfg_img['cfg_packed_position_ids'],
-            cfg_img_packed_query_indexes=generation_input_cfg_img['cfg_packed_query_indexes'],
-            cfg_img_key_values_lens=generation_input_cfg_img['cfg_key_values_lens'],
-            cfg_img_packed_key_value_indexes=generation_input_cfg_img['cfg_packed_key_value_indexes'],
-            enable_taylorseer=enable_taylorseer,
-        )
-
-        image = self.decode_image(unpacked_latent[0], image_shape)
-        return image
-
-        
-    def decode_image(self, latent, image_shape):
-        H, W = image_shape
-        h, w = H // self.model.latent_downsample, W // self.model.latent_downsample
-
-        latent = latent.reshape(1, h, w, self.model.latent_patch_size, self.model.latent_patch_size, self.model.latent_channel)
-        latent = torch.einsum("nhwpqc->nchpwq", latent)
-        latent = latent.reshape(1, self.model.latent_channel, h * self.model.latent_patch_size, w * self.model.latent_patch_size)
-        image = self.vae_model.decode(latent)
-        image = (image * 0.5 + 0.5).clamp(0, 1)[0].permute(1, 2, 0) * 255
-        image = Image.fromarray((image).to(torch.uint8).cpu().numpy())
-
-        return image
-
-    @torch.no_grad()
-    def gen_text(self, gen_context, max_length: int = 500, do_sample: bool = True, temperature: float = 1.0):
-        gen_context = deepcopy(gen_context)
-        past_key_values = gen_context['past_key_values']
-        kv_lens = gen_context['kv_lens']
-        ropes = gen_context['ropes']
-
-        generation_input = self.model.prepare_start_tokens(kv_lens, ropes, self.new_token_ids)
-        unpacked_latent = self.model.generate_text(
-            past_key_values=past_key_values,
-            max_length=max_length,
-            do_sample=do_sample,
-            temperature=temperature,
-            end_token_id=self.new_token_ids['eos_token_id'],
-            **generation_input,
-        )
-        output = self.tokenizer.decode(unpacked_latent[:,0])
-        output = output.split('<|im_end|>')[0].split('<|im_start|>')[1]
-        return output
-        
-    @torch.no_grad()
-    def interleave_inference(
-        self,
-        input_lists: List[Union[str, Image.Image]],
-        think=False,
-        understanding_output=False,
-
-        max_think_token_n=1000,
-        do_sample=False,
-        text_temperature=0.3,
-        cfg_text_scale=3.0,
-        cfg_img_scale=1.5,
-        cfg_interval=[0.4, 1.0],
-        timestep_shift=3.0,
-        num_timesteps=50,
-        cfg_renorm_min=0.0,
-        cfg_renorm_type="global",
-        image_shapes=(1024, 1024),
-        enable_taylorseer=False,
-    ) -> List[Union[str, Image.Image]]:
-
-        output_list = []
-        gen_context = self.init_gen_context()
-        cfg_text_context = deepcopy(gen_context)
-        cfg_img_context = deepcopy(gen_context)
-
-        with torch.autocast(device_type="cuda", enabled=True, dtype=torch.bfloat16):
-            if think:
-                if understanding_output:
-                    system_prompt = VLM_THINK_SYSTEM_PROMPT 
-                else:
-                    system_prompt = GEN_THINK_SYSTEM_PROMPT
-                gen_context = self.update_context_text(system_prompt, gen_context)
-                cfg_img_context = self.update_context_text(system_prompt, cfg_img_context)
-
-            for input_term in input_lists:
-                if isinstance(input_term, str):
-                    cfg_text_context = deepcopy(gen_context)
-                    gen_context = self.update_context_text(input_term, gen_context)
-                    cfg_img_context = self.update_context_text(input_term, cfg_img_context)
-
-                elif isinstance(input_term, Image.Image):
-                    input_term = self.vae_transform.resize_transform(pil_img2rgb(input_term))
-                    gen_context = self.update_context_image(input_term, gen_context, vae=not understanding_output)
-
-                    image_shapes = input_term.size[::-1]
-                    cfg_text_context = deepcopy(gen_context)
-
-                else:
-                    raise ValueError(f"Unsupported input type: {type(input_term)}")
-
-            if understanding_output:
-                gen_text = self.gen_text(gen_context, do_sample=do_sample, temperature=text_temperature, max_length=max_think_token_n)
-                output_list.append(gen_text)
-
-            else:
-                if think:
-                    gen_text = self.gen_text(gen_context, do_sample=do_sample, temperature=text_temperature, max_length=max_think_token_n)
-                    gen_context = self.update_context_text(gen_text, gen_context)
-                    output_list.append(gen_text)
-
-                img = self.gen_image(
-                    image_shapes, 
-                    gen_context, 
-                    cfg_text_precontext=cfg_text_context, 
-                    cfg_img_precontext=cfg_img_context,
-
-                    cfg_text_scale=cfg_text_scale, 
-                    cfg_img_scale=cfg_img_scale, 
-                    cfg_interval=cfg_interval, 
-                    timestep_shift=timestep_shift, 
-                    num_timesteps=num_timesteps,
-                    cfg_renorm_min=cfg_renorm_min,
-                    cfg_renorm_type=cfg_renorm_type,
-                    enable_taylorseer=enable_taylorseer,
-                )
-
-                output_list.append(img)
-
-        return output_list
-    
-    def __call__(
-        self, 
-        image: Optional[Image.Image] = None, 
-        text: Optional[str] = None, 
-        **kargs
-    ) -> Dict[str, Any]:
-        output_dict = {'image': None, 'text': None}
-
-        if image is None and text is None:
-            print('Please provide at least one input: either an image or text.')
-            return output_dict
-
-        input_list = []
-        if image is not None:
-            input_list.append(image)
-        if text is not None:
-            input_list.append(text)
-
-        output_list = self.interleave_inference(input_list, **kargs)
-
-        for i in output_list:
-            if isinstance(i, Image.Image):
-                output_dict['image'] = i
-            elif isinstance(i, str):
-                output_dict['text'] = i
-        return output_dict
+    def editing(self, **kwargs):
+        raise NotImplementedError("Reciprocal training defines text-to-image generation and VQA; editing needs an explicit conditioning recipe")

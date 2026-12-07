@@ -8,17 +8,17 @@ from safetensors.torch import load_file
 
 import torch
 import torch.distributed as dist
-from data.data_utils import add_special_tokens, pil_img2rgb
-from data.transforms import ImageTransform
-from modeling.bagel import (
+from ...data.data_utils import add_special_tokens, pil_img2rgb
+from ...data.transforms import ImageTransform
+from ...modeling.bagel import (
     BagelConfig, Bagel, Qwen2Config, Qwen2ForCausalLM, SiglipVisionConfig, SiglipVisionModel
 )
-from modeling.qwen2 import Qwen2Tokenizer
-from modeling.autoencoder import load_ae
+from ...modeling.qwen2 import Qwen2Tokenizer
+from ...modeling.autoencoder import load_ae
 
 import copy
 from PIL import Image
-from modeling.bagel.qwen2_navit import NaiveCache
+from ...modeling.bagel.qwen2_navit import NaiveCache
 
 
 def setup_distributed():

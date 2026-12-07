@@ -6,15 +6,11 @@ import torch
 from accelerate import init_empty_weights
 from safetensors.torch import load_file
 
-from .native import add_bagel_path
+from ..data.data_utils import add_special_tokens
+from .autoencoder import load_ae
+from .bagel import Bagel, BagelConfig, Qwen2Config, Qwen2ForCausalLM, SiglipVisionConfig, SiglipVisionModel
+from .qwen2 import Qwen2Tokenizer
 
-add_bagel_path()
-from data.data_utils import add_special_tokens
-from modeling.autoencoder import load_ae
-from modeling.bagel import BagelConfig, Qwen2Config, Qwen2ForCausalLM, SiglipVisionConfig, SiglipVisionModel
-from modeling.qwen2 import Qwen2Tokenizer
-
-from .model import ReciprocalBagel
 
 
 def build_model(model_path, method, *, materialize=True, dtype=torch.float32, base_weights="ema.safetensors",
@@ -37,7 +33,7 @@ def build_model(model_path, method, *, materialize=True, dtype=torch.float32, ba
     with init_empty_weights():
         language = Qwen2ForCausalLM(llm)
         vision = SiglipVisionModel(vit)
-        model = ReciprocalBagel(language, vision, config, method, special_tokens)
+        model = Bagel(language, vision, config, method, special_tokens)
         model.vit_model.vision_model.embeddings.convert_conv2d_to_linear(vit)
     if materialize:
         state = load_file(str(path / base_weights), device="cpu")

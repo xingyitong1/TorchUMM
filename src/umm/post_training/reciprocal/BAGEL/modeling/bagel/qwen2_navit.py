@@ -22,7 +22,7 @@ from torch.nn.functional import scaled_dot_product_attention
 from transformers.utils import ModelOutput
 
 from flash_attn import flash_attn_varlen_func
-from modeling.qwen2.modeling_qwen2 import (
+from ..qwen2.modeling_qwen2 import (
     Qwen2Attention, 
     Qwen2MLP, 
     Qwen2PreTrainedModel, 
@@ -31,8 +31,8 @@ from modeling.qwen2.modeling_qwen2 import (
     apply_rotary_pos_emb,
 )
 
-from modeling.qwen2.configuration_qwen2 import Qwen2Config as _Qwen2Config
-from modeling.cache_utils.taylorseer import (
+from ..qwen2.configuration_qwen2 import Qwen2Config as _Qwen2Config
+from ..cache_utils.taylorseer import (
     cal_type, taylor_cache_init, derivative_approximation, taylor_formula,
 )
 
@@ -985,7 +985,10 @@ class Qwen2Model(Qwen2PreTrainedModel):
         packed_position_ids: torch.Tensor,
         packed_und_token_indexes: Optional[torch.LongTensor] = None,
         packed_gen_token_indexes: Optional[torch.LongTensor] = None,
-    ) -> torch.Tensor:
+        capture_layer_indices: Tuple[int, ...] = (),
+        capture_token_indexes: Optional[torch.LongTensor] = None,
+    ) -> torch.Tensor | Tuple[torch.Tensor, dict[int, torch.Tensor]]:
+        """Return normalized tokens and, when requested, stopped block states."""
 
         if self.config.freeze_und:
             packed_sequence[packed_und_token_indexes] = packed_sequence[packed_und_token_indexes].detach()
@@ -1006,7 +1009,8 @@ class Qwen2Model(Qwen2PreTrainedModel):
                 packed_gen_token_indexes=packed_gen_token_indexes,
             )
 
-        for decoder_layer in self.layers:
+        captured = {}
+        for layer_index, decoder_layer in enumerate(self.layers):
             packed_sequence = decoder_layer(
                 packed_sequence=packed_sequence,
                 sample_lens=sample_lens,
@@ -1014,6 +1018,11 @@ class Qwen2Model(Qwen2PreTrainedModel):
                 packed_position_embeddings=packed_position_embeddings,
                 **extra_inputs
             )
+            if layer_index in capture_layer_indices:
+                # Stopped VAE-position features supervise G2U. Capture here,
+                # inside the native decoder loop, without recomputation hooks.
+                captured[layer_index] = (packed_sequence.detach() if capture_token_indexes is None
+                                         else packed_sequence.detach()[capture_token_indexes])
 
         if self.use_moe:
             packed_sequence_ = torch.zeros_like(packed_sequence)
@@ -1021,9 +1030,12 @@ class Qwen2Model(Qwen2PreTrainedModel):
             if self.config.freeze_und:
                 packed_sequence_[packed_und_token_indexes] = packed_sequence_[packed_und_token_indexes].detach()
             packed_sequence_[packed_gen_token_indexes] = self.norm_moe_gen(packed_sequence[packed_gen_token_indexes])
-            return packed_sequence_
+            last_hidden_state = packed_sequence_
         else:
-            return self.norm(packed_sequence)
+            last_hidden_state = self.norm(packed_sequence)
+        if capture_layer_indices:
+            return last_hidden_state, captured
+        return last_hidden_state
 
     def forward_inference(
         self,
