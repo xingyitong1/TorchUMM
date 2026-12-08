@@ -1,0 +1,16 @@
+inference:
+  backbone: janus_flow
+  backbone_cfg:
+    model_path: output/janus_flow/sft/step-0001000/ema
+    janus_root: src/umm/post_training/sft/Janus
+    vae_path: pretrained_models/sdxl-vae
+    torch_dtype: bfloat16
+    seed: 42
+    generation_cfg:
+      parallel_size: 1
+      cfg_weight: 2.0
+      num_inference_steps: 30
+  request:
+    task: generation
+    prompt: A red ceramic teapot on a wooden table, soft daylight.
+    output_path: output/janus_flow/sft-sample.png

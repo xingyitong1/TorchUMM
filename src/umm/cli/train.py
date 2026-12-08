@@ -29,6 +29,10 @@ def run_train_command(args: Any) -> int:
     cfg = _unwrap_train_block(raw_cfg)
 
     pipeline = cfg.get("pipeline", "recA")
+    if pipeline == "janus_flow_sft":
+        from umm.post_training.sft.janus_flow.pipeline import run_janus_flow_sft_train
+        run_janus_flow_sft_train(cfg, config_path=args.config)
+        return 0
     if pipeline == "reciprocal":
         from umm.post_training.reciprocal.pipeline import run_reciprocal_train
         run_reciprocal_train(cfg, config_path=args.config)

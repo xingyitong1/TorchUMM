@@ -665,6 +665,7 @@ TorchUMM supports multiple post-training strategies:
 | Method           | Description                                | Config                                                      |
 | :--------------- | :----------------------------------------- | :---------------------------------------------------------- |
 | **SFT**    | Supervised fine-tuning                     | `configs/posttrain/bagel_sft.yaml`                        |
+| **JanusFlow SFT** | Native flow matching + understanding CE, optional REPA and EMA | [config](configs/posttrain/janus_flow_sft.yaml), [guide](src/umm/post_training/sft/Janus/train/README-flow.md) |
 | **OmniGen2 joint SFT** | Generation/editing/VQA SFT with component-overlay export | `configs/posttrain/omnigen2_sft.yaml` |
 | **OpenUni SFT** | Official OpenUni MMEngine SFT through the unified CLI | `configs/posttrain/openuni_sft.yaml` |
 | **IRG**    | Interleaved Reasoning Generation (2-stage) | `configs/posttrain/irg_stage1.yaml` / `irg_stage2.yaml` |

@@ -1,0 +1,12 @@
+# Install torch/torchvision matching your CUDA environment separately.
+transformers==4.49.0
+diffusers==0.32.2
+timm==1.0.12
+accelerate==1.2.1
+attrdict3==2.0.2
+einops>=0.6
+sentencepiece>=0.1.99
+safetensors>=0.4.3
+Pillow>=9.4
+numpy<2
+PyYAML>=6

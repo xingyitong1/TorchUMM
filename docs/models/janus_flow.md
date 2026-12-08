@@ -27,6 +27,22 @@ JanusFlow uses `ShallowUViTEncoder`/`ShallowUViTDecoder` for encoding/decoding l
 
 Understanding is nearly identical to Janus-Pro.
 
+## Supervised fine-tuning
+
+JanusFlow now has a native joint generation/understanding SFT entry point under
+`src/umm/post_training/sft/Janus/train/post_train_flow.py`. It uses continuous
+rectified flow, answer-only cross entropy, optional sixth-block REPA, CFG dropout,
+EMA, DDP and resumable Hugging Face checkpoints. It is separate from Janus-Pro's
+discrete image-token trainer and does not yet implement reciprocal post-training.
+
+```bash
+PYTHONPATH=src python -m umm.cli.main train --config configs/posttrain/janus_flow_sft.yaml
+```
+
+Configure the model, VAE and generation/understanding JSON(L) paths first. See the
+[SFT guide](../../src/umm/post_training/sft/Janus/train/README-flow.md) for dependencies,
+data formats, standalone migration, loss definitions and validation scope.
+
 ## Inference
 
 ### Python API

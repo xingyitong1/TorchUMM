@@ -48,7 +48,7 @@ from timm.layers import (
     PatchEmbed,
     resample_abs_pos_embed,
 )
-from timm.models._manipulate import checkpoint_seq, named_apply
+from timm.models._manipulate import named_apply
 
 
 def _no_grad_trunc_normal_(tensor, mean, std, a, b):
@@ -565,7 +565,11 @@ class VisionTransformer(nn.Module):
         x = self.patch_drop(x)
         x = self.norm_pre(x)
         if self.grad_checkpointing and not torch.jit.is_scripting():
-            x = checkpoint_seq(self.blocks, x)
+            # SFT alternates branches with unused parameters; reentrant
+            # checkpointing is incompatible with DDP's unused-parameter scan.
+            from torch.utils.checkpoint import checkpoint
+            for block in self.blocks:
+                x = checkpoint(block, x, use_reentrant=False)
         else:
             x = self.blocks(x)
         x = self.norm(x)
