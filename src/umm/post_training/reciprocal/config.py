@@ -32,6 +32,7 @@ def load_config(path):
 
 @dataclass
 class MethodConfig:
+    enabled: bool = True  # False preserves native BAGEL sampling and CE/MSE forward.
     # Explicit zero-based block-output indices, from RepFlow Appendix C.2.
     target_layers: tuple[int, ...] = (5, 12, 19, 26)
     mask_ratio: float = 0.75

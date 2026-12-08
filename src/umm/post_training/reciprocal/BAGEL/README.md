@@ -15,3 +15,6 @@ commands, [TRAIN.md](TRAIN.md) for training and [EVAL.md](EVAL.md) for inference
 The source retains its original license and copyright notices. Historical
 upstream demo/evaluation assets are retained; the entry points above and the
 TorchUMM adapter are the maintained interfaces for reciprocal checkpoints.
+
+Training now reuses the native BAGEL data/loop/FSDP/EMA/checkpoint framework.
+See [RECIPROCAL_CHANGES.md](RECIPROCAL_CHANGES.md) for the minimal extensions.

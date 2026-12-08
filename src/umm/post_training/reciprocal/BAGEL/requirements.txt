@@ -12,3 +12,8 @@ pyarrow>=11
 sentencepiece>=0.1.99
 # Tests / distributed smoke
 pytest>=7
+
+# Native BAGEL streaming data and logging
+decord==0.6.0
+opencv-python>=4.7
+wandb

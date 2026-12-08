@@ -7,7 +7,9 @@ python reciprocal/BAGEL/gen.py --config reciprocal/BAGEL/configs/generation.yaml
 ```
 
 Set `inference.backbone_cfg.model_path` to the base model files and
-`checkpoint_path` to a completed training checkpoint. Generation jointly denoises
+`checkpoint_path` to a native training checkpoint directory containing `reciprocal_config.json`.
+EMA weights are used by default; set `checkpoint_file: model.safetensors` for
+raw weights. Native zero-based step IDs are preserved. Generation jointly denoises
 semantic and VAE tokens from independent noise. For VQA, set request task to
 `understanding`, supply `images` and `prompt`, and use
 `params.max_think_token_n` to control output length.

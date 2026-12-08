@@ -4,7 +4,7 @@ inference:
   backbone: bagel_reciprocal
   backbone_cfg:
     model_path: pretrained_models/BAGEL-7B-MoT
-    checkpoint_path: output/reciprocal/bagel/step-0010000
+    checkpoint_path: output/reciprocal/bagel/checkpoints/0009999
     seed: 42
     understanding_cfg:
       max_think_token_n: 1000

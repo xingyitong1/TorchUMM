@@ -16,14 +16,19 @@ Image.MAX_IMAGE_PIXELS = 20_000_000
 
 class T2IIterableDataset(DistributedIterableDataset):
     def __init__(
-        self, dataset_name, transform, tokenizer, data_dir_list, num_used_data, 
+        self, dataset_name, transform, tokenizer, data_dir_list, num_used_data,
         local_rank=0, world_size=1, num_workers=8, data_status=None,
+        vit_transform=None, reciprocal=False,
     ):
         """
         data_dir_list: list of data directories contains parquet files
         num_used_data: list of number of sampled data paths for each data directory
         """
         super().__init__(dataset_name, local_rank, world_size, num_workers)
+        self.vit_transform = vit_transform
+        self.reciprocal = reciprocal
+        if reciprocal and vit_transform is None:
+            raise ValueError("Reciprocal T2I requires vit_image_transform_args")
         self.transform = transform
         self.tokenizer = tokenizer
         self.data_status = data_status
@@ -100,7 +105,19 @@ class T2IIterableDataset(DistributedIterableDataset):
                                 'special_token_loss': 0,
                                 'special_token_label': None,
                             })
-                        
+
+                            image_tensor_list = [image_tensor]
+                            if self.reciprocal:
+                                vit_image = self.vit_transform(image)
+                                vh, vw = vit_image.shape[-2:]
+                                num_tokens += vh * vw // self.vit_transform.stride ** 2
+                                image_tensor_list.insert(0, vit_image)
+                                sequence_plan.append({
+                                    'type': 'vit_image', 'enable_cfg': 0, 'loss': 0,
+                                    'special_token_loss': 0, 'special_token_label': None,
+                                    'reciprocal_semantic': True,
+                                })
+
                             sequence_plan.append({
                                 'type': 'vae_image',
                                 'enable_cfg': 0,
@@ -110,7 +127,7 @@ class T2IIterableDataset(DistributedIterableDataset):
                             })
 
                             sample = dict(
-                                image_tensor_list=[image_tensor], 
+                                image_tensor_list=image_tensor_list,
                                 text_ids_list=text_ids_list,
                                 num_tokens=num_tokens,
                                 sequence_plan=sequence_plan,

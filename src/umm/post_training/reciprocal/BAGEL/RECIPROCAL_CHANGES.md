@@ -1,23 +1,41 @@
-# Reciprocal changes in BAGEL source
+# Changes relative to native BAGEL
 
-The method is integrated directly into `Bagel` in
-`modeling/bagel/bagel.py`: semantic denoising and masked prediction heads are
-initialized there; `forward` dispatches generation, G2U, full-image VQA and
-velocity prediction. The previous standalone `ReciprocalBagel(Bagel)` class
-and parallel `reciprocal/bagel/` directory have been removed.
+## Preserved training infrastructure
 
-`Qwen2Model.forward_train` in `modeling/bagel/qwen2_navit.py` captures the
-requested stopped VAE-token states inside its native layer loop. MoT layers
-select packed versus cached computation from their input form, allowing packed
-joint denoising in eval mode while retaining cached text decoding.
+`data/dataset_base.py` is restored from native BAGEL. `PackedDataset.__iter__`,
+`build_datasets` and `set_epoch` are unchanged, including weighted group sampling,
+mandatory groups, overflow buffering and token-budget packing. Native image
+transforms and model/data/training argument dataclasses are preserved.
+`train/pretrain_unified_navit.py` retains the original packed CE/MSE loop,
+CE reweighting option, AdamW/schedulers, EMA update, logging and data-status logic.
+`train/fsdp_utils.py` retains native FSDP precision settings and checkpoint format.
 
-`train/pretrain_unified_navit.py` is now the reciprocal trainer, not an unused
-original trainer. `train/fsdp_utils.py` owns the BAGEL block policy and uses
-shared checkpoint utilities. `data/dataset_base.py` provides the paired image
-and VQA data; native `data_utils.py` contains the sequence builder.
+## Necessary method extensions
 
-`inferencer.py` owns joint sampling and VQA, and `gen.py` is the inference CLI.
-The active model, trainer and inferencer use package-relative imports, so another architecture's
-`modeling` or `data` package cannot be picked up accidentally. No runtime source
-resolver or external BAGEL dependency remains. Native parameter names, including
-new reciprocal heads, are preserved for checkpoint compatibility.
+- T2I data adds a full-image ViT view immediately before the target VAE block.
+  These tokens count towards the original packing budget. Two metadata fields
+  identify image pairs and spatial grids; they do not implement another sampler.
+- Native `Bagel.forward(**packed_data)` adds noised semantic tokens, generation
+  expert routing, semantic velocity loss and stopped target capture. For the
+  mixed encoder call, only paired generation features are detached; VQA keeps
+  its encoder gradient. The existing full/noise mask modes implement the required
+  block-causal direction without replacing native main-forward masking.
+- Native Qwen2 captures selected VAE-token layer states. Only the G2U masked
+  understanding forward runs separately. Zero-weight dummy G2U input on ranks
+  without T2I pairs keeps FSDP collective order aligned.
+- Predictor blocks join native FSDP/checkpoint wrapping. The standard EMA includes
+  the new parameters and is used for inference; it is not a second G2U teacher.
+  Module initialization is synchronized so newly initialized heads agree across
+  HYBRID_SHARD replica groups even with native rank-dependent random seeds.
+- `reciprocal_config.json` supplements native checkpoint files. Inference reads
+  raw/EMA safetensors; old experimental DCP inference remains read-only compatible.
+
+## Small correctness fixes
+
+DataLoader omits prefetch_factor when num_workers=0. Saves/logs occur only at
+optimizer boundaries; final checkpoint numbering uses the last completed step
+and one-step jobs save correctly. Automatic resume tolerates a nonexistent
+checkpoint directory, and explicitly missing resume paths fail instead of silently
+starting from scratch. Native data-status resume semantics are retained; no
+claim of exact RNG/buffer reconstruction or cross-topology optimizer resharding
+is made.

@@ -1164,6 +1164,8 @@ class Qwen2ForCausalLM(Qwen2PreTrainedModel):
         packed_position_ids: torch.Tensor,
         packed_und_token_indexes: Optional[torch.LongTensor] = None,
         packed_gen_token_indexes: Optional[torch.LongTensor] = None,
+        capture_layer_indices: Tuple[int, ...] = (),
+        capture_token_indexes: Optional[torch.LongTensor] = None,
     ) -> torch.Tensor:
 
         outputs = self.model(
@@ -1173,6 +1175,8 @@ class Qwen2ForCausalLM(Qwen2PreTrainedModel):
             attention_mask=attention_mask,
             packed_und_token_indexes=packed_und_token_indexes,
             packed_gen_token_indexes=packed_gen_token_indexes,
+            capture_layer_indices=capture_layer_indices,
+            capture_token_indexes=capture_token_indexes,
         )
         return outputs
 

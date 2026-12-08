@@ -14,7 +14,12 @@ from PIL import Image
 from ..config import MethodConfig
 from ..flow import JointSchedule, sample_joint
 from .modeling.loading import build_model
-from .data.dataset_base import image_tensor, position_ids
+from .data.transforms import ImageTransform
+from .data.data_utils import get_flattened_position_ids_extrapolate, pil_img2rgb
+
+
+def position_ids(grid, max_side):
+    return get_flattened_position_ids_extrapolate(*grid, 1, max_side)
 
 
 VLM_THINK_SYSTEM_PROMPT = '''You should first think about the reasoning process in the mind and then provide the user with the answer. 
@@ -65,22 +70,38 @@ class InterleaveInferencer:
 
     def load(self, cfg):
         checkpoint = Path(cfg["checkpoint_path"])
-        if not (checkpoint / "complete.json").exists():
-            raise ValueError(f"Checkpoint is not complete: {checkpoint}")
-        saved = json.loads((checkpoint / "config.json").read_text())
-        method = MethodConfig(**saved.get("method", {}))
-        self.model, self.vae, self.tokenizer = build_model(cfg.get("model_path", saved["model_path"]), method, dtype=torch.bfloat16)
-        state = {"model": self.model.state_dict()}
-        # Evaluation workers may own independent process groups; each loads a
-        # complete inference model without cross-worker collectives.
-        dcp.load_state_dict(state, storage_reader=dcp.FileSystemReader(checkpoint / "shards"), no_dist=True)
-        self.model.load_state_dict(state["model"], strict=True)
-        del state
+        native_recipe = checkpoint / "reciprocal_config.json"
+        if native_recipe.exists():
+            saved = json.loads(native_recipe.read_text())
+            method = MethodConfig(**saved["method"])
+            if not method.enabled:
+                raise ValueError("This is a native-baseline checkpoint; use the ordinary BAGEL inference adapter")
+            weights = checkpoint / cfg.get("checkpoint_file", "ema.safetensors")
+            self.model, self.vae, self.tokenizer = build_model(
+                cfg.get("model_path", saved["model_path"]), method, dtype=torch.bfloat16,
+                weights_path=weights, native_args=saved.get("args", {}),
+            )
+            self.vit_transform_args = saved["datasets"]["t2i_pretrain"]["vit_image_transform_args"]
+        elif (checkpoint / "complete.json").exists():
+            # Read pre-native-restoration checkpoints; new training never writes DCP.
+            saved = json.loads((checkpoint / "config.json").read_text())
+            method = MethodConfig(**saved.get("method", {}))
+            self.model, self.vae, self.tokenizer = build_model(cfg.get("model_path", saved["model_path"]), method, dtype=torch.bfloat16)
+            self.model.native_text_dropout = False
+            state = {"model": self.model.state_dict()}
+            dcp.load_state_dict(state, storage_reader=dcp.FileSystemReader(checkpoint / "shards"), no_dist=True)
+            self.model.load_state_dict(state["model"], strict=True)
+            edge = saved.get("data", {}).get("vit_edge", 448)
+            self.vit_transform_args = dict(max_image_size=edge, min_image_size=edge, image_stride=14)
+        else:
+            raise ValueError(f"Missing reciprocal checkpoint metadata: {checkpoint}")
         self.device = torch.device(cfg.get("device", f"cuda:{os.environ.get('LOCAL_RANK', 0)}"))
         torch.cuda.set_device(self.device)
         self.model.to(self.device).eval()
         self.vae.to(self.device).eval()
-        self.vit_edge = saved.get("data", {}).get("vit_edge", 448)
+        self.vit_edge = self.vit_transform_args["max_image_size"]
+        understanding_transform = saved.get("datasets", {}).get("vlm_sft", {}).get("image_transform_args", self.vit_transform_args)
+        self.vit_transform = ImageTransform(**cfg.get("understanding_transform_args", understanding_transform))
         self.seed = cfg.get("seed", 42)
         self.sample_index = 0
         self.defaults = cfg.get("generation_cfg", {})
@@ -107,13 +128,13 @@ class InterleaveInferencer:
         image_list = []
         for path in images or []:
             with Image.open(path) as image:
-                image_list.append(image.convert("RGB"))
+                image_list.append(pil_img2rgb(image))
         if options.get("think", False):
             prompt = VLM_THINK_SYSTEM_PROMPT + "\n" + (prompt or "")
         with torch.autocast("cuda", dtype=torch.bfloat16):
             text = self.model.chat(
                 self.tokenizer, self.model.special_tokens,
-                lambda image: image_tensor(image, self.vit_edge, self.model.vit_patch_size),
+                self.vit_transform,
                 image_list, prompt or "", max_length=options.get("max_think_token_n", 1000),
                 do_sample=options.get("do_sample", False), temperature=options.get("text_temperature", 0.3),
             )

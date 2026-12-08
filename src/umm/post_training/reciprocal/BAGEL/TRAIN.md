@@ -1,24 +1,18 @@
-# Reciprocal BAGEL training
+# Native BAGEL training with reciprocal objectives
 
-The native `train/pretrain_unified_navit.py` entry point trains G2U, U2G and
-complete-image VQA. From the parent of `reciprocal/`:
+Use the native `train/pretrain_unified_navit.py` entry point. Data sampling,
+packing, mixed CE/MSE forward, optimizer/scheduler, EMA, logging and checkpoints
+follow BAGEL. Reciprocal adds paired semantic tokens and one extra G2U forward.
 
-```bash
-torchrun --standalone --nproc_per_node=8 \
-  reciprocal/BAGEL/train/pretrain_unified_navit.py \
-  --config reciprocal/BAGEL/configs/reciprocal.yaml
-```
+The TorchUMM recipe is `configs/posttrain/bagel_reciprocal.yaml`. Its `train.args`
+keys match native `ModelArguments`, `DataArguments` and `TrainingArguments`.
+Grouped datasets are configured by `args.dataset_config_file`; sample weights,
+mandatory groups, token budgets and image transforms retain native semantics.
 
-Edit paths and hyperparameters in that YAML. In TorchUMM use
-`umm train --config configs/posttrain/bagel_reciprocal.yaml`. Multi-node launch
-uses normal torchrun options; there is no four/eight-GPU limit.
+Native image-caption parquet and VQA JSONL are read directly. Use
+`BAGEL_EXAMPLE_DATA` for the provided examples, or edit `data/dataset_info.py`
+for production datasets. In reciprocal T2I, add `vit_image_transform_args`
+alongside the original `image_transform_args`; both views use the same image.
 
-Install `BAGEL/requirements.txt` and matching FlashAttention. Supply native
-BAGEL weights, image-caption JSONL and BAGEL/LLaVA VQA JSONL. Use
-`python -m reciprocal.BAGEL.data.prepare_example` to convert official T2I data.
-See [../README.md](../README.md) for the exact inputs and migration layout.
-
-Generation is followed by a separate G2U forward on the same T2I images. VQA
-uses complete images independently. The trainer uses BF16 computation, FSDP,
-activation checkpointing, global per-microbatch token normalization and sharded
-checkpoints. `training.resume_from` restores completed checkpoints.
+Read [../README.md](../README.md) for launch, standalone migration and checkpoint
+commands. Shared method code contains no alternative training framework.

@@ -21,42 +21,32 @@ or another BAGEL source tree. Dependencies, weights and data are external inputs
 
 ## Training contract
 
-Each update uses two datasets and three separately backpropagated branches:
+Data sampling and training infrastructure are native BAGEL: grouped streaming
+readers, `DataConfig` / `PackedDataset`, weighted and mandatory groups, token
+budgets, overflow buffers, image transforms, CE reweighting, native AdamW and
+schedulers, FSDP, EMA, logs and `FSDPCheckpoint`.
 
-1. **Generation / U2G.** On an image-caption pair, compute clean semantic tokens
-   with the shared SigLIP + connector and image latents with the frozen VAE.
-   Add independent Gaussian noise to both representations. Pack
-   `[caption, semantic tokens, VAE tokens]`, including BAGEL's native boundary
-   tokens. Both noisy visual streams use the generation expert; text and
-   boundary tokens use the understanding expert. Two heads predict flow
-   velocities. SigLIP + connector are detached **only in this branch** by default.
-2. **G2U.** Reuse the generation branch's stopped VAE-position hidden states from
-   blocks `[5, 12, 19, 26]` (zero-based). Make an **additional** understanding
-   forward on the **same T2I image**, selecting visible RGB patches **before
-   SigLIP**. The visible tokens pass through SigLIP, connector and BAGEL's
-   understanding expert. No caption, timestep, reference noise or clean hidden
-   patches enter this understanding forward. The prediction head restores the
-   full grid and uses timestep embeddings at missing positions. Smooth L1
-   supervision applies only to masked positions. G2U updates the understanding
-   path and predictor, with no gradient through the generator targets.
-3. **VQA.** Independently pack complete images followed by question/answer turns.
-   Compute native next-token cross entropy on answer tokens and EOS. No image
-   masking is applied to this branch.
+1. The native T2I reader adds a paired ViT view before the target VAE block in
+   `sequence_plan`. Normal VQA images remain complete. Original parquet/VQA data
+   formats and group sampling are retained; new tokens count towards packing budgets.
+2. One native packed forward computes CE, VAE velocity MSE and semantic velocity
+   MSE. Paired semantic tokens follow the generation expert. Only the generation
+   feature slices are stopped after SigLIP + connector, retaining VQA gradients
+   in the same packed encoder pass. Text, semantic and VAE blocks retain the
+   native full/noise/causal attention rules.
+3. The generation pass captures detached VAE-token states at the configured layers.
+   One extra masked understanding forward on those same T2I images computes G2U.
+   Its gradient is accumulated before the native optimizer/EMA update. There is
+   no separate VQA loader or third VQA forward.
+4. The native EMA model is preserved for parameter smoothing and inference. G2U
+   targets still come from the online generation forward, not the EMA model.
 
-The total objective is
-
-```
-L = image_loss_weight * L_image_flow
-  + semantic_loss_weight * L_semantic_flow
-  + g2u_loss_weight * L_masked_features
-  + ce_loss_weight * L_answer_tokens
-```
-
-There is **no U2G REPA/cosine alignment loss**. Semantic flow predicts the
-SigLIP + connector output (BAGEL hidden width, 3584 for the released model),
-before adding spatial or temporal embeddings. The semantic velocity target is
-stopped even when encoder freezing is disabled; that ablation propagates the
-generation gradient through the noised semantic input.
+The objective adds `method.semantic_loss_weight * L_semantic` and
+`method.g2u_loss_weight * L_G2U` to native `args.mse_weight * L_mse` and
+`args.ce_weight * L_ce`. There is no REPA/cosine U2G objective. `method.enabled:
+false` disables the additions for a native CE/MSE baseline. Other native dataset
+families retain their existing sequence plans and objectives; the new pairing
+is enabled only for the T2I group.
 
 ### Attention and geometry
 
@@ -112,108 +102,96 @@ times. Sampling integrates each stream with its **own time difference**, so held
 streams do not move. Euler and Heun are implemented. Only the noise trajectory
 is borrowed from SFD; no SemVAE or REPA term is introduced.
 
-## Environment and example data
+## Environment, data and launch
 
-Use the native BAGEL dependency versions. A tested combination is Python 3.11,
-PyTorch 2.5.1/CUDA 12.4, torchvision 0.20.1, transformers 4.49.0,
-FlashAttention 2.7.4.post1 and accelerate 1.2.1. Install the extra requirements
-from `src/umm/post_training/reciprocal/BAGEL/requirements.txt`; FlashAttention
-must match the installed torch, CUDA and C++ ABI.
+Use the native BAGEL environment and `BAGEL/requirements.txt`, including
+FlashAttention, PyArrow, decord, OpenCV and wandb. The validation environment is
+`/home/zwl/xyt/torchumm-reciprocal-env` (torch 2.5.1, transformers 4.49.0).
+The base model files and official BAGEL example data are already present on
+this validation machine.
 
-Download `ByteDance-Seed/BAGEL-7B-MoT` into
-`pretrained_models/BAGEL-7B-MoT`, including `ema.safetensors`, `ae.safetensors`,
-the two native config JSON files and tokenizer files.
+The recipe now uses native arguments:
 
-Download and unpack the [official BAGEL examples](https://lf3-static.bytednsdoc.com/obj/eden-cn/nuhojubrps/bagel_example.zip)
-under `output/reciprocal/`, then convert the T2I examples:
-
-```bash
-PYTHONPATH=src python -m umm.post_training.reciprocal.BAGEL.data.prepare_example \
-  --source output/reciprocal/bagel_example/t2i \
-  --output output/reciprocal/data
+```yaml
+train:
+  pipeline: reciprocal
+  torchrun:
+    nproc_per_node: 8
+  env:
+    BAGEL_EXAMPLE_DATA: output/reciprocal/bagel_example
+  args:
+    model_path: pretrained_models/BAGEL-7B-MoT
+    dataset_config_file: src/umm/post_training/reciprocal/BAGEL/data/configs/reciprocal.yaml
+    # ...native ModelArguments/DataArguments/TrainingArguments...
+  method:
+    enabled: true
+    # ...predictor, masking, semantic-flow options...
 ```
-
-The VQA loader accepts BAGEL's original LLaVA JSONL directly. Custom generation
-JSONL records have `image` and `caption` fields. VQA records have `image` (a path
-or a list of paths) and `conversations` containing `from: human/gpt/system` and
-`value`. Paths resolve relative to the manifest or the configured image root.
-The first version trains text-to-image and image VQA; video and image editing
-require their own data/conditioning definition.
-
-## Launch and ablations
 
 ```bash
 PYTHONPATH=src python -m umm.cli.main train \
   --config configs/posttrain/bagel_reciprocal.yaml
 ```
 
-The example config targets eight GPUs. Use `train.torchrun.nnodes`, `node_rank`,
-`nproc_per_node`, `master_addr` and `master_port` for multi-node jobs. There is no
-four/eight-GPU limit. FULL_SHARD uses all ranks; `training.shard_size` selects
-HYBRID_SHARD, e.g. 8 shards per node with replicas across nodes.
+Use `--set train.args.lr=...`, `train.args.total_steps`, etc. The old
+`train.training` / `train.data` schema is rejected to avoid silently ignoring
+old overrides. Resolution, data-group weights and mandatory flags are in the
+YAML named by `args.dataset_config_file`. There are no independent fixed
+`generation_batch_size` or `understanding_batch_size` loaders. Sample counts
+per update depend on the native token budget; adding semantic tokens can change
+how many samples fit without changing the sampling rule.
 
-FP32 parameters/optimizer states and BF16 computation are the default. For a
-short four-A6000 memory check, BF16 parameters/optimizer states can be selected
-explicitly without changing the method or production defaults:
+The example reads original T2I parquet and VQA JSONL directly. No generation
+JSONL conversion is needed. Register other datasets through native
+`BAGEL/data/dataset_info.py`. Keep enough shards/rows for the rank/worker layout.
+When both native tasks are enabled, preserve the native mandatory-group convention.
+The recipe excludes editing from this initial T2I/VQA experiment; native editing
+readers and sequence support remain available.
 
-```bash
-PYTHONPATH=src python -m umm.cli.main train \
-  --config configs/posttrain/bagel_reciprocal.yaml \
-  --set train.torchrun.nproc_per_node=4 \
-  --set train.training.parameter_dtype=bfloat16 \
-  --set train.training.total_steps=2 \
-  --set train.training.warmup_steps=0 \
-  --set train.data.vit_edge=224 \
-  --set train.data.image_edge=256 \
-  --set train.data.num_workers=0 \
-  --set train.training.output_dir=output/reciprocal/full-smoke
+The eight-GPU recipe uses native token-budget defaults (32768 expected, 36864
+maximum, 16384 per sample), FP32 master parameters, BF16 compute/reduction,
+native AdamW epsilon/betas, constant warmup schedule and EMA=0.9999. These
+settings are not reduced to fit the four-A6000 validation server. Set native
+`num_replicate`, `num_shard` and `sharding_strategy` for the target GPU topology.
+GPU sharding is required for the sequential reciprocal backwards; the exposed
+CPU-offload combination is rejected when it would make gradient accumulation
+unsafe. See the standalone instructions in the method's README.
+
+## Checkpoints and inference
+
+Native checkpoint structure is restored:
+
+```text
+checkpoints/0000001/
+  model.safetensors
+  ema.safetensors
+  optimizer.00000-of-00008.pt
+  ...
+  scheduler.pt
+  data_status.pt
+  reciprocal_config.json
 ```
 
-Useful ablations:
+The directory is a zero-based optimizer-step ID: `0000001` resumes at index 2.
+`args.resume_from`, `auto_resume`, `resume_model_only` and `finetune_from_ema`
+retain native meaning. Model-only loading can start a new optimizer run;
+full optimizer restore needs a compatible native shard layout. Data progress
+uses native per-rank/per-worker indices rather than replaying custom JSONL
+loaders. No extra exact-RNG/buffer-resume guarantee is introduced.
 
-| Configuration | Effect |
-| --- | --- |
-| `method.freeze_generation_encoder: false` | Allow U2G gradients into SigLIP + connector |
-| `method.g2u_loss_weight: 0` | Disable masked understanding forward and target capture |
-| `method.ce_loss_weight: 0` | Disable VQA dataset/forward |
-| Both generation loss weights `0` | Use generation states only as a stopped G2U teacher |
-| `method.semantic_offset: 0.25`, `time_distribution: uniform` | Semantic-first schedule |
-| `method.target_layers`, `mask_ratio`, `predictor_*` | Feature/predictor ablations |
-
-Forward/backward runs sequentially per branch; no second full BAGEL teacher is
-allocated. FSDP wraps decoder, vision and predictor blocks; activation
-checkpointing is enabled by default. Losses are normalized by **global** token
-counts before FSDP gradient averaging. Gradient accumulation synchronizes each
-microbatch, avoiding the full-gradient memory cost of FSDP `no_sync()`.
-
-## Checkpoints and evaluation
-
-Checkpoints contain model, predictor, both flow heads, sharded optimizer state,
-scheduler, per-rank RNG, data-loader offsets and the resolved config.
-`training.resume_from` resumes a completed `step-XXXXXXX` directory.
-Model/optimizer shards can be resharded when world size changes; exact data/RNG
-continuation requires the original world size. A `complete.json` marker is
-written only after all ranks finish saving.
-
-Use backbone **`bagel_reciprocal`** for evaluation; the ordinary `bagel` generator
-does not implement the additional semantic denoising trajectory.
+Inference uses the base model config/tokenizer/VAE plus the native checkpoint:
 
 ```bash
 PYTHONPATH=src python -m umm.cli.main infer \
   --config configs/inference/bagel_reciprocal_generation.yaml \
-  --set inference.backbone_cfg.checkpoint_path=output/reciprocal/bagel/step-0010000
+  --set inference.backbone_cfg.checkpoint_path=output/reciprocal/bagel/checkpoints/0009999
 ```
 
-Generation initializes both streams from independent noise, applies text CFG
-to both predicted velocities, and decodes only the final VAE latent. It needs
-no reference image or SigLIP invocation. VQA uses the native BAGEL cached text
-decoder and shared trained weights. Existing evaluation configs can select the
-new backbone and provide `model_path` plus `checkpoint_path`.
-Ready-to-edit examples are provided in
-`configs/eval/geneval/geneval_bagel_reciprocal_generate.yaml` and
-`configs/eval/mmmu/mmmu_bagel_reciprocal.yaml`. GenEval and DPG pass distinct
-per-sample seeds to this adapter; repeated generation calls without an explicit
-seed also advance the adapter's seed.
+The default is `ema.safetensors`; `checkpoint_file: model.safetensors` selects
+raw weights. Generation jointly samples both streams from noise, while VQA
+uses complete images and the saved native VQA transform. The older experimental
+DCP snapshots remain readable for inference only; native training does not write
+or automatically resume their optimizer state.
 
 ## Verification
 
@@ -221,44 +199,26 @@ seed also advance the adapter's seed.
 PYTHONPATH=src python -m pytest \
   src/umm/post_training/reciprocal/test_core.py \
   src/umm/post_training/reciprocal/BAGEL/test_reciprocal.py \
+  src/umm/post_training/reciprocal/BAGEL/test_native_training.py \
   src/umm/post_training/reciprocal/BAGEL/test_portability.py -q
-
 PYTHONPATH=src torchrun --standalone --nproc_per_node=4 -m \
   umm.post_training.reciprocal.BAGEL.train.smoke_distributed \
-  --backend flex --output output/reciprocal/smoke-flex
+  --output output/reciprocal/native-empty-ranks
 ```
 
-The tests cover actual branch gradients, masked versus full-image inputs,
-VAE-to-semantic leakage, cross-sample attention, flow signs/endpoints and
-per-stream integration. The distributed smoke uses native BAGEL layers with
-small dimensions, unequal per-rank packs, accumulation, meta initialization,
-activation recomputation and a sharded checkpoint round trip. It checks
-implementation behavior; it does not establish a quality improvement from
-post-training.
+Validation on 2026-12-08: 33 tests passed. Disabled-method CE/MSE matched the
+original BAGEL forward exactly on the tested packed inputs and random seed.
+AST comparisons verify that native sampling/group/epoch functions and argument
+dataclasses are unchanged; image transforms are byte-identical to the reference.
+The four-GPU native trainer ran on small BAGEL weights with official tokenizer,
+VAE and example parquet/VQA data, CE reweighting, accumulation and EMA. Native
+safetensors/optimizer/data-status files were saved, automatic resume loaded them
+at the correct next step, and EMA inference generated an image. A separate
+four-rank test covered unequal packs, T2I-empty ranks, activation checkpointing,
+EMA update arithmetic and native optimizer/data-status restoration. A
+HYBRID_SHARD run also verified identical initialization across replica groups.
+A relocated copy ran the native four-GPU trainer with all `umm` imports blocked.
 
-Validation on the four-A6000 machine (2026-12-07): 23 unit/native-CUDA/relocation tests
-passed. A small native BAGEL with the official tokenizer, VAE and example data
-completed the actual CLI training pipeline, saved after two steps, resumed at
-step three, and loaded for generation and VQA inference. The same checkpoint
-resumed after resharding from four to two ranks. A separate four-rank
-HYBRID_SHARD run exercised semantic-first scheduling, an unfrozen generation
-encoder and gradient accumulation. GenEval's generation runner produced two
-distinct samples for one prompt. Local logs are under `output/reciprocal/`.
-These runs use small randomly initialized BAGEL transformer weights; they are
-integration checks, not a full-size pretrained-model training result.
-The original BAGEL checkpoint was also downloaded, verified against its
-Hugging Face SHA256, and loaded on CPU with no missing or unexpected native
-parameters (28 decoder layers; 14,658,519,904 total parameters including the
-new heads). Full-size GPU training was not run because another process occupied
-the four validation GPUs. See `output/reciprocal/full-weight-check.txt`.
-
-After integrating the method directly into BAGEL, the complete `reciprocal/`
-directory was copied outside TorchUMM and every `umm` import was explicitly
-blocked. Four-GPU standalone training and standalone inference from a
-pre-existing checkpoint passed in that copy. Tests also assert that the task
-forwards belong to the native `Bagel` class and that no parallel lowercase
-`bagel/` directory exists.
-After this source integration, four-GPU restoration from an existing checkpoint
-reproduced the same losses and gradient norm at the resumed step. Standalone
-generation from that checkpoint reproduced the pre-refactor output pixel for
-pixel, and the standalone VQA entry point also completed successfully.
+These are small-model correctness/integration checks, not evidence of full-size
+training convergence or an efficiency improvement over native BAGEL. Logs are
+under `output/reciprocal/native-restore/` and `output/reciprocal/native-empty-ranks.log`.

@@ -1,91 +1,104 @@
-# Reciprocal: G2U + U2G
+# Reciprocal: native BAGEL training + G2U/U2G
 
-BAGEL is modified directly under `BAGEL/`. Its `Bagel` class owns the new heads
-and task forwards, its Qwen2 decoder collects stopped intermediate features,
-and its native training and inference files run the method. There is one BAGEL
-implementation and no parallel `bagel/` wrapper or `ReciprocalBagel` subclass.
-
-Only architecture-independent components live outside `BAGEL/`, for reuse by
-future backbones:
+BAGEL is modified directly under `BAGEL/`. Training reuses its native
+`DataConfig`, streaming datasets, `PackedDataset`, sequence plans, image
+transforms, FSDP wrapper, optimizer/scheduler, EMA, logs and `FSDPCheckpoint`.
+The previous independent JSONL loaders, fixed per-task batches and DCP training
+checkpoint implementation have been removed.
 
 ```text
 reciprocal/
-├── config.py                    # Method hyperparameters and config loading
-├── predictor.py                 # Masked prediction head and feature-grid alignment
-├── attention.py                 # Packed block-causal masks
-├── flow.py                      # Joint noise schedules and numerical integration
-├── distributed.py               # Generic FSDP and sharded checkpoint helpers
-├── pipeline.py                  # Backbone dispatch / torchrun launcher
+├── config.py, predictor.py, flow.py, attention.py  # reusable method components
+├── pipeline.py                                  # torchrun dispatch
 └── BAGEL/
-    ├── modeling/bagel/bagel.py   # Bagel: G2U, U2G, complete-image VQA
-    ├── modeling/bagel/qwen2_navit.py  # Native layer-feature capture
-    ├── modeling/loading.py      # BAGEL weights/config/tokenizer construction
-    ├── data/dataset_base.py      # Image-caption and VQA data
-    ├── data/data_utils.py        # Native patch/token packing
-    ├── train/pretrain_unified_navit.py  # Reciprocal training loop
-    ├── train/fsdp_utils.py       # BAGEL-specific wrapping policy
-    ├── inferencer.py             # Joint denoising and VQA inference
-    ├── gen.py                    # Inference CLI
-    └── configs/                 # BAGEL training/inference recipes
+    ├── data/dataset_base.py       # native group sampling, token packing, collation
+    ├── data/t2i_dataset.py        # native parquet reader + paired ViT view
+    ├── data/transforms.py         # unchanged native image transforms
+    ├── data/configs/reciprocal.yaml
+    ├── modeling/bagel/bagel.py    # native packed forward + semantic loss / G2U
+    ├── train/pretrain_unified_navit.py  # native loop, EMA and data-status handling
+    ├── train/fsdp_utils.py        # native FSDP/checkpoint code + predictor wrapping
+    ├── inferencer.py, gen.py      # joint sampling / VQA
+    └── configs/reciprocal.yaml
 ```
 
-G2U uses T2I pairs. A separate masked understanding forward predicts stopped
-multi-layer generation features; only visible RGB patches enter SigLIP, and
-VQA independently uses complete images. U2G jointly denoises SigLIP + connector
-features and VAE latents with the order text → semantic tokens → image tokens.
-SigLIP + connector are frozen only in the generation branch by default.
+One packed forward computes native CE/MSE plus semantic velocity loss. An
+additional masked understanding forward uses stopped features from the paired
+T2I images for G2U. VQA stays in the main packed forward with complete images.
+Both backwards finish before the native optimizer and EMA update.
 
-## Run in TorchUMM
+## Launch
+
+From the TorchUMM root, in the BAGEL environment:
 
 ```bash
 PYTHONPATH=src python -m umm.cli.main train --config configs/posttrain/bagel_reciprocal.yaml
-PYTHONPATH=src python -m umm.cli.main infer --config configs/inference/bagel_reciprocal_generation.yaml
 ```
+
+The recipe now uses `train.args` for native BAGEL arguments and `train.method`
+for the added objectives. Old `train.training` / `train.data` overrides are
+rejected. Use `train.args.total_steps`, `train.args.lr`, `train.args.num_workers`,
+`train.args.checkpoint_dir`, etc. Data-group weights, mandatory groups and image
+transforms belong in the YAML selected by `args.dataset_config_file`.
+
+Official BAGEL example parquet and VQA data are consumed directly; no conversion
+into a second generation JSONL format is needed. The example recipe sets
+`BAGEL_EXAMPLE_DATA=output/reciprocal/bagel_example`. Register production data in
+`BAGEL/data/dataset_info.py`, as in native BAGEL. Each group's shard/row count
+must support its ranks and workers. Keep the native mandatory generation/VQA
+configuration when both native losses are enabled.
 
 ## Standalone migration
 
-Copy the entire `reciprocal/` directory, install the dependencies in
-`BAGEL/requirements.txt` and a compatible FlashAttention build, and supply the
-weights and data separately. No other TorchUMM application code is required.
-The validated environment uses Python 3.11, torch 2.5.1/CUDA 12.4,
-transformers 4.49.0 and FlashAttention 2.7.4.post1.
-
-From the copied directory's parent, edit paths in the recipes and run:
+Copy `reciprocal/`, install `BAGEL/requirements.txt` plus matching FlashAttention,
+and supply model weights/data. Edit paths in `BAGEL/configs/reciprocal.yaml`.
+From the directory containing the copied `reciprocal/`:
 
 ```bash
+export BAGEL_EXAMPLE_DATA=/data/bagel_example
 torchrun --standalone --nproc_per_node=8 \
   reciprocal/BAGEL/train/pretrain_unified_navit.py \
   --config reciprocal/BAGEL/configs/reciprocal.yaml
+```
 
+Set the standalone recipe's `args.dataset_config_file` to
+`reciprocal/BAGEL/data/configs/reciprocal.yaml`. Relative paths resolve from the
+working directory. Native HfArgumentParser flags also work without `--config`;
+`--reciprocal_config PATH` optionally loads method-only settings.
+
+`method.enabled: false` disables pairing and the auxiliary objectives for a
+native CE/MSE baseline. Original CE/MSE weights and the timestep shift are
+controlled by `args.ce_weight`, `args.mse_weight`, and `args.timestep_shift`.
+
+## Native checkpoints
+
+A checkpoint contains `model.safetensors`, `ema.safetensors`, optimizer shards,
+`scheduler.pt`, `data_status.pt`, plus `reciprocal_config.json` recording the
+added method configuration. Directory names retain native zero-based step IDs:
+`0000001` is saved after the second optimizer update and resumes at step index 2.
+Resume optimizer/data progress with the native `resume_from`, `auto_resume`,
+`resume_model_only` and `finetune_from_ema` options. Full optimizer resume needs
+compatible native sharding; changing topology can use model-only fine-tuning.
+The previous DCP checkpoints are still readable for inference, but are not
+native training-resume checkpoints.
+
+Inference defaults to EMA weights and keeps base config/tokenizer/VAE files
+separate via `model_path`:
+
+```bash
 python reciprocal/BAGEL/gen.py --config reciprocal/BAGEL/configs/generation.yaml
 ```
 
-For multi-node training, replace `--standalone` with the usual torchrun topology
-arguments. Direct script invocation takes topology from those arguments;
-`train.torchrun` is used by the TorchUMM launcher. Relative model/data/output
-paths resolve from the working directory.
-
-BAGEL needs `ema.safetensors`, `ae.safetensors`, `llm_config.json`,
-`vit_config.json` and tokenizer files. Generation JSONL contains `image` and
-`caption`; VQA JSONL contains `image` and LLaVA-style `conversations`.
-
-```bash
-python -m reciprocal.BAGEL.data.prepare_example \
-  --source /data/bagel_example/t2i --output /data/reciprocal
-```
-
-The method options include `freeze_generation_encoder`, `semantic_offset`,
-`target_layers` (zero-based), predictor size, masking ratio and loss weights.
-`training.resume_from` restores sharded training state. Existing reciprocal
-checkpoints retain their parameter names and load into the modified `Bagel`.
+## Verification
 
 ```bash
 python -m pytest reciprocal/test_core.py reciprocal/BAGEL/test_reciprocal.py \
-  reciprocal/BAGEL/test_portability.py -q
+  reciprocal/BAGEL/test_native_training.py reciprocal/BAGEL/test_portability.py -q
 torchrun --standalone --nproc_per_node=4 -m \
-  reciprocal.BAGEL.train.smoke_distributed --backend flex --output output/smoke
+  reciprocal.BAGEL.train.smoke_distributed --output output/native-smoke
 ```
 
-Tests assert that G2U/U2G live in the native `Bagel` class and that a relocated
-copy works with all `umm` imports blocked. Detailed algorithm and validation
-notes are in TorchUMM's `docs/post-training-reciprocal.md`.
+Tests compare disabled-method CE/MSE directly with the original BAGEL forward,
+check preservation of native sampler/defaults/transforms, verify branch gradients,
+and exercise native FSDP/EMA, accumulation, T2I-empty ranks and checkpoint restore.
+See `docs/post-training-reciprocal.md` in TorchUMM for algorithm details.

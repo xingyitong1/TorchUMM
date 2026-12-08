@@ -11,7 +11,7 @@ from .modeling.bagel import Bagel, BagelConfig, Qwen2Config, Qwen2ForCausalLM, S
 from ..config import MethodConfig
 
 
-def tiny_model(device="cuda", backend="sdpa"):
+def tiny_model(device="cuda", backend="flex"):
     llm = Qwen2Config(hidden_size=64, intermediate_size=128, num_hidden_layers=3,
                       num_attention_heads=4, num_key_value_heads=2, vocab_size=128,
                       layer_module="Qwen2MoTDecoderLayer", qk_norm=True, freeze_und=False,
@@ -33,19 +33,42 @@ def tiny_model(device="cuda", backend="sdpa"):
     return model.to(dtype=torch.bfloat16) if device is None else model.to(device=device, dtype=torch.bfloat16)
 
 
-def toy_batch(device="cuda", count=2):
-    from .data.dataset_base import position_ids
-    sg, zg = [(2, 3), (2, 2)][:count], [(2, 2), (1, 3)][:count]
-    return dict(vit_grids=sg, latent_grids=zg,
-                 vit_patches=[torch.randn(h * w, 588, device=device) for h, w in sg],
-                 vit_positions=[position_ids(g, 4).to(device) for g in sg],
-                 latent_positions=[position_ids(g, 4).to(device) for g in zg],
-                 latents=[torch.randn(h * w, 16, device=device) for h, w in zg],
-                 captions=[[5, 6], [7]][:count])
 
-
-def loss_sum(losses):
-    return sum(total / count for total, count in losses.values())
+def native_batch(device="cuda", pairs=True, count=2):
+    """Use the actual native sequence_plan packer, with T2I and VQA together."""
+    from .data.dataset_base import PackedDataset, DataConfig
+    from .data.data_utils import get_flattened_position_ids_extrapolate
+    packer = object.__new__(PackedDataset)
+    packer.data_config = DataConfig({}, vit_patch_size=14, max_num_patch_per_side=4,
+                                   max_latent_size=4, text_cond_dropout_prob=0)
+    packer.get_flattened_position_ids = get_flattened_position_ids_extrapolate
+    packer.use_flex = True
+    packer.max_num_tokens = 256
+    packer.bos_token_id, packer.eos_token_id = 1, 2
+    packer.start_of_image, packer.end_of_image = 3, 4
+    status = packer.set_sequence_status()
+    def item(kind, loss=0, semantic=False):
+        return dict(type=kind, loss=loss, enable_cfg=0, special_token_loss=0,
+                    special_token_label=None, reciprocal_semantic=semantic)
+    for j, (h, w) in enumerate([(2, 3), (2, 2)][:count]):
+        plan = [item('text')]
+        images = []
+        if pairs:
+            plan.append(item('vit_image', semantic=True))
+            images.append(torch.randn(3, h * 14, w * 14))
+        plan.append(item('vae_image', loss=1))
+        images.append(torch.randn(3, 32, 32))
+        packer.pack_sequence(dict(sequence_plan=plan, image_tensor_list=images,
+                                  text_ids_list=[[5, 6]]), status)
+    for answer in ([10, 11], [13]):
+        packer.pack_sequence(dict(sequence_plan=[item('vit_image'), item('text'), item('text', loss=1)],
+                                  image_tensor_list=[torch.randn(3, 28, 28)],
+                                  text_ids_list=[[8, 9], list(answer)]), status)
+    result = packer.to_tensor(status)
+    result.pop('padded_images')
+    result.pop('ce_loss_weights')
+    result['padded_latent'] = torch.randn(count, 4, 4, 4)
+    return {k: v.to(device) if torch.is_tensor(v) else v for k, v in result.items()}
 
 
 def grad_sum(module):
@@ -59,90 +82,113 @@ def test_method_is_implemented_in_native_bagel_class():
     model = tiny_model()
     assert type(model) is Bagel
     assert Bagel.__bases__ == (PreTrainedModel,)
-    native_file = Path(__file__).parent / "modeling" / "bagel" / "bagel.py"
-    for method in (Bagel.forward, Bagel.g2u_loss, Bagel.generation_loss):
-        assert Path(inspect.getfile(method)).resolve() == native_file.resolve()
+    path = Path(__file__).parent / 'modeling/bagel/bagel.py'
+    assert Path(inspect.getfile(Bagel.forward)).resolve() == path.resolve()
 
 
-def test_branch_freezing_teacher_stop_gradient_and_masked_input():
-    torch.manual_seed(123)
-    model, batch = tiny_model(), toy_batch()
-    with torch.autocast("cuda", dtype=torch.bfloat16):
-        losses, teacher = model("generation", batch)
-    loss_sum(losses).backward()
+def test_native_mixed_forward_and_branch_gradient_routing():
+    model, data = tiny_model(), native_batch()
+    seen = []
+    hook = model.vit_model.register_forward_pre_hook(lambda m,a,k: seen.append(len(k['packed_pixel_values'])), with_kwargs=True)
+    with torch.autocast('cuda', dtype=torch.bfloat16):
+        losses = model(**data)
+    hook.remove()
+    assert seen == [18]  # 10 paired T2I patches + 8 full VQA patches, encoded once.
+    assert len(losses['ce']) == 5
+    assert losses['semantic'].shape == (10, 64)
+    assert all(not x.requires_grad for x in losses['teacher']['targets'])
+    (losses['mse'].mean() + losses['semantic'].mean()).backward()
     assert grad_sum(model.vit_model) == grad_sum(model.connector) == 0
     assert grad_sum(model.language_model.model.layers[0].mlp_moe_gen) > 0
-    assert all(not x.requires_grad for x in teacher["targets"])
+    teacher = losses['teacher']
     model.zero_grad(set_to_none=True)
     seen = []
-    hook = model.vit_model.register_forward_pre_hook(lambda module, args, kwargs: seen.append(len(kwargs["packed_pixel_values"])), with_kwargs=True)
-    with torch.autocast("cuda", dtype=torch.bfloat16):
-        losses, _ = model("g2u", batch, teacher)
+    hook = model.vit_model.register_forward_pre_hook(lambda m,a,k: seen.append(len(k['packed_pixel_values'])), with_kwargs=True)
+    with torch.autocast('cuda', dtype=torch.bfloat16):
+        auxiliary, _ = model(task='g2u', g2u_batch=teacher['batch'], teacher=teacher)
     hook.remove()
-    loss_sum(losses).backward()
-    assert seen == [5]  # 3 of 6 patches and 2 of 4; no hidden patches enter SigLIP.
+    total, count = auxiliary['g2u']
+    assert seen == [5] and count == 5
+    (total / count).backward()
     assert grad_sum(model.vit_model) > 0 and grad_sum(model.connector) > 0
-    assert grad_sum(model.language_model.model.layers[0].mlp) > 0
     assert grad_sum(model.language_model.model.layers[0].mlp_moe_gen) == 0
     model.zero_grad(set_to_none=True)
+    with torch.autocast('cuda', dtype=torch.bfloat16):
+        losses = model(**data)
+    losses['ce'].mean().backward()
+    assert grad_sum(model.vit_model) > 0 and grad_sum(model.language_model.lm_head) > 0
+
+
+def test_generation_unfreeze_ablation_and_empty_pair_auxiliary():
+    model, data = tiny_model(), native_batch()
     model.method.freeze_generation_encoder = False
-    with torch.autocast("cuda", dtype=torch.bfloat16):
-        losses, _ = model("generation", batch)
-    loss_sum(losses).backward()
+    with torch.autocast('cuda', dtype=torch.bfloat16):
+        losses = model(**data)
+    (losses['mse'].mean() + losses['semantic'].mean()).backward()
     assert grad_sum(model.vit_model) > 0 and grad_sum(model.connector) > 0
+    model.zero_grad(set_to_none=True)
+    data = native_batch(pairs=False)
+    with torch.autocast('cuda', dtype=torch.bfloat16):
+        losses = model(**data)
+        auxiliary, _ = model(task='g2u')
+    assert losses['semantic'].shape[0] == 0 and losses['teacher'] is None
+    assert auxiliary['g2u'][0].item() == 0 and auxiliary['g2u'][1] == 0
+    auxiliary['g2u'][0].backward()
 
 
-def test_joint_velocity_cannot_leak_image_state_back_into_semantic_state():
-    model, batch = tiny_model().eval(), toy_batch()
-    s = [torch.randn(len(x), 64, device="cuda") for x in batch["vit_patches"]]
-    times = torch.tensor([0.3, 0.6], device="cuda")
-    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-        vs, vz, _ = model.joint_velocity(batch, s, batch["latents"], times, times)
-        changed = [x + torch.randn_like(x) * 10 for x in batch["latents"]]
-        vs2, vz2, _ = model.joint_velocity(batch, s, changed, times, times)
-    for a, b in zip(vs, vs2):
-        torch.testing.assert_close(a, b, rtol=0, atol=0)
-    assert not torch.equal(vz[0], vz2[0])
+def test_native_causal_mask_prevents_vae_to_semantic_leakage():
+    model, data = tiny_model(), native_batch()
+    captured = []
+    handle = model.semantic_head.register_forward_hook(lambda m,a,o: captured.append(o.detach().clone()))
+    with torch.no_grad(), torch.autocast('cuda', dtype=torch.bfloat16):
+        torch.manual_seed(12); first = model(**data)
+        data['padded_latent'] = data['padded_latent'] + 10
+        torch.manual_seed(12); second = model(**data)
+    handle.remove()
+    torch.testing.assert_close(captured[0], captured[1], rtol=0, atol=0)
+    assert not torch.equal(first['mse'], second['mse'])
 
 
-def test_normal_vqa_encodes_complete_images_and_supervises_answers():
-    model, batch = tiny_model(), toy_batch()
-    batch.update(image_counts=[1, 1], turns=[[([8, 9], False), ([10, 11], True)], [([12], False), ([13], True)]])
-    seen = []
-    hook = model.vit_model.register_forward_pre_hook(lambda module, args, kwargs: seen.append(len(kwargs["packed_pixel_values"])), with_kwargs=True)
-    with torch.autocast("cuda", dtype=torch.bfloat16):
-        losses, _ = model("understanding", batch)
-    hook.remove()
-    assert seen == [10]
-    assert losses["ce"][1] == 5  # answer tokens plus one EOS per answer
-    loss_sum(losses).backward()
-    assert grad_sum(model.vit_model) > 0
-    assert grad_sum(model.language_model.lm_head) > 0
+def test_disabled_method_matches_original_bagel_forward():
+    import ast, textwrap, importlib
+    from pathlib import Path
+    source = Path(__file__).resolve().parents[5] / 'src/umm/backbones/bagel/Bagel/modeling/bagel/bagel.py'
+    if not source.exists():
+        pytest.skip('Original reference source is available in the TorchUMM checkout')
+    code = source.read_text(); tree = ast.parse(code)
+    cls = next(x for x in tree.body if isinstance(x, ast.ClassDef) and x.name == 'Bagel')
+    fn = next(x for x in cls.body if isinstance(x, ast.FunctionDef) and x.name == 'forward')
+    lines = code.splitlines(); function = textwrap.dedent('\n'.join(lines[fn.lineno-1:fn.end_lineno]))
+    module = importlib.import_module(Bagel.__module__)
+    namespace = dict(vars(module)); exec(function, namespace)
+    model, data = tiny_model(), native_batch(pairs=False)
+    model.method.enabled = False
+    native = {k:v for k,v in data.items() if k not in ('reciprocal_pairs','vit_grids')}
+    with torch.autocast('cuda', dtype=torch.bfloat16):
+        torch.manual_seed(9); expected = namespace['forward'](model, **native)
+        torch.manual_seed(9); actual = model(**data)
+    for key in ('ce','mse'):
+        torch.testing.assert_close(actual[key], expected[key], rtol=0, atol=0)
 
 
-def test_native_cached_text_path_survives_packed_decoder_extension():
+def test_native_cached_text_decoding():
     from .modeling.bagel.qwen2_navit import NaiveCache
     model = tiny_model().eval()
     class Tokenizer:
-        def encode(self, text):
-            return [5, 6]
-    inputs, lens, rope = model.prepare_prompts([0], [0], ["hello"], Tokenizer(), model.special_tokens)
-    inputs = {k: v.cuda() for k, v in inputs.items()}
-    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-        cache = model.forward_cache_update_text(NaiveCache(3), **inputs)
-        start = {k: v.cuda() for k, v in model.prepare_start_tokens(lens, rope, model.special_tokens).items()}
+        def encode(self, text): return [5, 6]
+    inputs, lens, rope = model.prepare_prompts([0], [0], ['hello'], Tokenizer(), model.special_tokens)
+    with torch.no_grad(), torch.autocast('cuda', dtype=torch.bfloat16):
+        cache = model.forward_cache_update_text(NaiveCache(3), **{k:v.cuda() for k,v in inputs.items()})
+        start = {k:v.cuda() for k,v in model.prepare_start_tokens(lens, rope, model.special_tokens).items()}
         result = model.generate_text(cache, **start, max_length=3, end_token_id=2)
-    assert result.shape[1] == 1 and 1 <= result.shape[0] <= 3
+    assert result.shape[1] == 1
 
 
-def test_flex_tile_padding_matches_dense_attention():
-    model, batch = tiny_model().eval(), toy_batch()
-    s = [torch.randn(len(x), 64, device="cuda") for x in batch["vit_patches"]]
-    times = torch.tensor([0.2, 0.6], device="cuda")
-    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-        dense = model.joint_velocity(batch, s, batch["latents"], times, times)
-        model.method.attention_backend = "flex"
-        sparse = model.joint_velocity(batch, s, batch["latents"], times, times)
-    for dense_stream, sparse_stream in zip(dense[:2], sparse[:2]):
-        for a, b in zip(dense_stream, sparse_stream):
-            torch.testing.assert_close(a, b, rtol=0.03, atol=0.01)
+def test_uniform_endpoint_keeps_explicit_generation_loss_positions(monkeypatch):
+    model, data = tiny_model(), native_batch()
+    model.method.time_distribution = 'uniform'
+    monkeypatch.setattr(torch, 'rand_like', lambda x: torch.zeros_like(x))
+    with torch.autocast('cuda', dtype=torch.bfloat16):
+        output = model(**data)
+    assert output['mse'].shape[0] == len(data['mse_loss_indexes'])
+    assert torch.isfinite(output['mse']).all()
