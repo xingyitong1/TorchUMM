@@ -108,6 +108,11 @@ activation checkpointing。梯度累积按 microbatch 计数，`total_steps` 指
 不同 rank、不同 microbatch 的有效答案数一起归一化，避免短答案 rank 被过度加权。
 DDP 在各任务的最后一个累积 microbatch 同步梯度，其余使用 `no_sync()`；不会为每个
 microbatch 重复 all-reduce。两种任务切换时保留独立的同步边界。
+`sync_each_microbatch=true` 改为每个 microbatch 同步，用额外通信换取较低梯度存储峰值。
+四卡示例配置开启此选项：完整模型、FP32 AdamW 和 GPU EMA 在 48 GB 卡上使用
+`no_sync()` 累积时，第二步会因新增梯度存储溢出。显存更大的 GPU 可以关闭此选项。
+训练日志记录全局生成/理解记录数、有效答案 token 数、各数据流 epoch/offset（rank 0）、
+单步耗时及各 rank 最大的 CUDA 分配/保留显存。
 
 每个 update 的生成样本数为 `world_size * generation_batch_size * gradient_accumulation_steps`，
 理解样本数同理；dataset 末批可能较小，DistributedSampler 会补齐 rank 样本数。
@@ -139,6 +144,12 @@ PYTHONPATH=src python -m umm.cli.main train --config configs/posttrain/janus_flo
 将 `model_path` 指向 checkpoint 并开启新的 `output_dir`，重新建立 optimizer/scheduler。
 仅在 update 边界保存；裁剪随机性按样本/epoch 固定，worker prefetch 不影响恢复。
 checkpoint 使用独立 step 目录，已有目录不覆盖。
+
+完整的 RNG/数据状态恢复不等于默认 CUDA 算子的逐字节确定性。实际大模型的 SigLIP
+混合精度反向存在重复运行差异，即使同一前向 loss 完全相同。需要严格数值复现时，从
+训练开始设置 `deterministic=true`；训练器会启用 PyTorch 确定性算法和 cuBLAS workspace
+配置，并禁用 cuDNN benchmark。此选项可能降低吞吐，恢复时须保持一致。
+EMA 恢复直接复制到现有张量，避免临时再分配一份完整 FP32 EMA 的 GPU 存储。
 
 在现有 `janus_flow` 推理或评估配置中设置：
 
@@ -184,5 +195,52 @@ python src/umm/post_training/sft/Janus/train/smoke_flow.py \
 从第一步恢复后的模型与 EMA safetensors 文件均与连续训练逐字节一致。EMA checkpoint
 的生成和理解前向通过；复制整个 `Janus/` 后，在阻止所有 `umm` 导入的环境中完成四卡
 独立训练。环境为 PyTorch 2.12.1+cu130、transformers 4.49.0、diffusers 0.32.2。
-日志和恢复校验位于 `output/janus_flow/`。验证使用小型随机初始化模型与官方 tokenizer；
-全量权重下载未完成，缓存保留供续传，尚未做完整预训练权重的联合训练或效果评测。
+这些初始日志和恢复校验位于 `output/janus_flow/`，使用小型随机初始化模型与官方 tokenizer。
+
+### 完整权重验证（2026-12-08）
+
+随后下载完成官方 JanusFlow-1.3B 和 SDXL VAE，分别核对 Hugging Face SHA256。
+官方模型的 587 个参数条目均匹配，无缺失、多余或形状不一致。用仓库原有、未经修改的
+JanusFlow backbone 运行 30 步推理，采集第 0、15、29 步的条件/无条件输入与 velocity，
+再由 SFT 模型计算：保持实际时间编码输入相同后，三处输出逐元素一致；三个问答输出
+也与原有 backbone 一致。比较时使用 FP64 做时间缩放往返，避免 CUDA FP32 的
+`968 / 1000 * 1000` 得到 `968.000061`，改变实际测试输入。
+
+四张 A6000 上完成 8 次完整模型联合更新：2056858384 个可训练参数，384 分辨率，
+FP32 参数/AdamW，BF16 autocast，REPA 第六层、EMA 0.99、梯度累积 2，
+`sync_each_microbatch=true`。每步全局读取 8 条生成、8 条理解记录及 515 个答案 token。
+正常训练的最大 CUDA allocated 为 42.35 GiB，reserved 为 43.81 GiB。
+
+| 检查 | 实测结果 |
+| --- | --- |
+| 真实 VAE | latent 为 `[1,4,48,48]`，scaling factor 0.13025，编码/重建有限值 |
+| 训练 CE | 第一步 1.19628，最后一步更新前 0.006751 |
+| 固定后验采样、噪声、t 的 flow MSE | 训练前 0.612705，训练后 0.582259 |
+| 固定理解数据的 CE | 训练前 1.196280，训练后 0.001141 |
+| 参数更新 | LLM、SigLIP、理解/生成 aligner、生成 encoder 和起始 embedding 均发生更新 |
+| 推理导出 | 普通及 EMA checkpoint 均通过现有 adapter 的生成和问答加载 |
+| 默认模式恢复 | 从第 7 步恢复，第 8 步三项 loss 完全一致；权重最大差 1.65e-5，EMA 最大差 9.54e-7 |
+| 确定性模式恢复 | 另外完成两步完整模型训练，从第一步恢复；第二步 loss、梯度范数、数据状态及普通/EMA 的四个 safetensors 分片均逐字节一致 |
+
+默认模式的差异在同一完整模型、同一输入重复反向时也能复现，集中观察到 SigLIP
+梯度不确定性；开启确定性算法后，所检查的重复梯度一致。因此不把默认混合精度恢复
+宣称为逐字节一致。
+确定性模式在同一四卡环境下的完整保存/恢复测试已验证逐字节一致，最大 allocated 为
+42.39 GiB，记录在 `full-validation/deterministic-resume-comparison/report.json`。
+
+此验证集来自 BAGEL 示例：生成侧 8 条记录实际只有 **1 张独立图片/1 个 caption**，
+理解侧为 8 张不同图片。它验证完整模型的训练机制和小数据拟合，不是泛化评测，
+也不验证 1:1 采样或当前 REPA 权重最优。
+
+可复现脚本为仓库根目录的 `scripts/validate_janus_flow.py`，支持 `reference`（原有
+backbone）、`compare`（SFT 前向对照和 VAE）、`evaluate`（固定噪声/答案损失）、
+`checkpoint`（保存后推理）和 `resume`（逐文件/逐张量比较）。`resume` 遇到任何数值差异
+会明确失败并保存差异报告。数据 manifest、配置、权重校验、日志和 JSON 报告在
+`output/janus_flow/full-validation/`；权重 SHA 校验记录在 `output/janus_flow/`。
+
+```bash
+python scripts/validate_janus_flow.py --mode reference \
+  --output output/janus_flow/full-validation/reference
+python scripts/validate_janus_flow.py --mode compare \
+  --output output/janus_flow/full-validation/compare
+```

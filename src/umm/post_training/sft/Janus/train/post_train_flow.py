@@ -5,6 +5,7 @@ import math
 import os
 import random
 import sys
+import time
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -40,6 +41,7 @@ class FlowArguments:
     generation_batch_size: int = 1
     understanding_batch_size: int = 1
     gradient_accumulation_steps: int = 1
+    sync_each_microbatch: bool = False
     total_steps: int = 1000
     lr: float = 2e-5
     min_lr: float = 0.0
@@ -63,6 +65,7 @@ class FlowArguments:
     ema_decay: float = 0.99
     num_workers: int = 4
     seed: int = 42
+    deterministic: bool = False
     log_every: int = 10
     save_every: int = 200
 
@@ -117,6 +120,13 @@ def make_scheduler(optimizer, args):
 
 def train(args):
     args.validate()
+    if args.deterministic:
+        # Set before CUDA context creation. Deterministic SDPA/SigLIP backward
+        # is needed for bitwise checkpoint continuation in mixed precision.
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+        torch.use_deterministic_algorithms(True)
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.deterministic = True
     local_rank = int(os.environ.get("LOCAL_RANK", 0))
     device = torch.device("cuda", local_rank) if torch.cuda.is_available() else torch.device("cpu")
     if device.type == "cuda":
@@ -206,16 +216,20 @@ def train(args):
         print(json.dumps({"trainable_parameters": sum(p.numel() for p in model.parameters() if p.requires_grad),
                           "world_size": world, "tasks": list(streams)}), flush=True)
     for step in range(start_step + 1, args.total_steps + 1):
+        tick = time.perf_counter()
+        if device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(device)
         # Normalize over ALL ranks and accumulation microbatches, not rank means.
         batches = {task: [stream.next() for _ in range(args.gradient_accumulation_steps)]
                    for task, stream in streams.items()}
-        counts = torch.zeros(2, dtype=torch.float64, device=device)
+        counts = torch.zeros(3, dtype=torch.float64, device=device)
         for task, microbatches in batches.items():
             for batch in microbatches:
                 if task == "generation":
                     counts[0] += batch["input_ids"].shape[0]
                 else:
                     counts[1] += (batch["labels"][:, 1:] != -100).sum().item()
+                    counts[2] += batch["input_ids"].shape[0]
         if world > 1:
             dist.all_reduce(counts)
         optimizer.zero_grad(set_to_none=True)
@@ -231,8 +245,11 @@ def train(args):
                     batch["input_ids"], batch["attention_mask"] = drop_condition(
                         batch["input_ids"], batch["attention_mask"], processor.pad_id, args.cfg_dropout)
                     batch["timesteps"] = sample_times(batch["input_ids"].shape[0], args, device)
-                # Synchronize once per task, preserving separate graph lifetimes.
-                sync = wrapped.no_sync() if world > 1 and micro + 1 < len(microbatches) else nullcontext()
+                # no_sync saves communication but can allocate a full additional
+                # gradient set beside DDP bucket views after set_to_none=True.
+                # Synchronizing each microbatch trades bandwidth for lower memory.
+                defer_sync = world > 1 and not args.sync_each_microbatch and micro + 1 < len(microbatches)
+                sync = wrapped.no_sync() if defer_sync else nullcontext()
                 with sync:
                     with torch.autocast(device.type, dtype=dtype, enabled=dtype != torch.float32):
                         losses = wrapped(task=task, **batch)
@@ -259,12 +276,26 @@ def train(args):
         if step % args.log_every == 0 or step == 1:
             if world > 1:
                 dist.all_reduce(metrics)
+            runtime = torch.tensor([
+                time.perf_counter() - tick,
+                torch.cuda.max_memory_allocated(device) / 2**30 if device.type == "cuda" else 0,
+                torch.cuda.max_memory_reserved(device) / 2**30 if device.type == "cuda" else 0,
+            ], dtype=torch.float64, device=device)
+            if world > 1:
+                dist.all_reduce(runtime, op=dist.ReduceOp.MAX)
             metrics[:2] /= counts[0].clamp_min(1)
             metrics[2] /= counts[1].clamp_min(1)
             if rank == 0:
                 print(json.dumps({"step": step, "flow": metrics[0].item(), "repa": metrics[1].item(),
                                   "ce": metrics[2].item(), "grad_norm": grad_norm.item(),
-                                  "lr": scheduler.get_last_lr()[0]}), flush=True)
+                                  "lr": scheduler.get_last_lr()[0],
+                                  "generation_samples": int(counts[0].item()),
+                                  "understanding_samples": int(counts[2].item()),
+                                  "answer_tokens": int(counts[1].item()),
+                                  "step_seconds": runtime[0].item(),
+                                  "peak_allocated_gib": runtime[1].item(),
+                                  "peak_reserved_gib": runtime[2].item(),
+                                  "loaders": {name: stream.state_dict() for name, stream in streams.items()}}), flush=True)
         if step % args.save_every == 0 or step == args.total_steps:
             save_checkpoint(args.output_dir, step, model, processor, optimizer, scheduler, streams, ema, asdict(args))
     if dist.is_initialized():

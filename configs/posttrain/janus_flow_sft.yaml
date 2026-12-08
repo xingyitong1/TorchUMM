@@ -21,6 +21,8 @@ train:
     generation_batch_size: 1
     understanding_batch_size: 1
     gradient_accumulation_steps: 4
+    # Lower gradient memory on 48 GB cards; set false on larger GPUs to reduce communication.
+    sync_each_microbatch: true
     total_steps: 1000
     lr: 2.0e-5
     warmup_steps: 100
@@ -41,3 +43,5 @@ train:
     log_every: 10
     save_every: 200
     seed: 42
+    # Enable for deterministic numerical reproduction; may reduce throughput.
+    deterministic: false

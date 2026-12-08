@@ -1,6 +1,7 @@
 """Compare actual DDP branch/accumulation gradients to a single-model reference."""
 import copy
 import os
+import argparse
 from contextlib import nullcontext
 
 import torch
@@ -36,6 +37,9 @@ def inputs(rank, micro, device):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--sync-each-microbatch", action="store_true")
+    args = parser.parse_args()
     rank = int(os.environ["RANK"])
     local_rank = int(os.environ["LOCAL_RANK"])
     world = int(os.environ["WORLD_SIZE"])
@@ -55,7 +59,7 @@ def main():
     total_ce = sum(r + 2 for r in range(world)) * accumulation
     for task_index in (0, 1):
         for micro in range(accumulation):
-            with wrapped.no_sync() if micro + 1 < accumulation else nullcontext():
+            with wrapped.no_sync() if not args.sync_each_microbatch and micro + 1 < accumulation else nullcontext():
                 out = wrapped(**inputs(rank, micro, device)[task_index])
                 loss = ((out["flow_sum"] + out["repa_sum"]) / total_gen if task_index == 0 else out["ce_sum"] / total_ce)
                 (loss * world).backward()
@@ -74,7 +78,7 @@ def main():
             if expected is not None:
                 torch.testing.assert_close(param.grad, expected, rtol=2e-4, atol=3e-6, msg=name)
                 checked += 1
-        print(f"PASS: {world} ranks, 2 branches, 2 accumulation microbatches, mixed image/text-only inputs, unequal answer counts, {checked} gradient tensors.", flush=True)
+        print(f"PASS: {world} ranks, 2 branches, 2 accumulation microbatches, sync_each_microbatch={args.sync_each_microbatch}, mixed image/text-only inputs, unequal answer counts, {checked} gradient tensors.", flush=True)
     dist.barrier()
     dist.destroy_process_group()
 

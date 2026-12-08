@@ -97,6 +97,9 @@ def load_training_state(path, optimizer, scheduler, streams, ema, device, args):
         raise ValueError("Exact resume needs the original world size; use model_path for weight-only fine-tuning.")
     # Catch silent changes to the objective, optimizer, data order or LR schedule.
     mutable = {"resume_from", "model_path", "output_dir", "save_every", "log_every", "num_workers"}
+    # Checkpoints predating this memory/communication option used no_sync.
+    state["args"].setdefault("sync_each_microbatch", False)
+    state["args"].setdefault("deterministic", False)
     changed = [k for k, v in args.items() if k not in mutable and state["args"].get(k) != v]
     if changed:
         raise ValueError(f"Resume configuration changed: {changed}. Use model_path for a new run.")
@@ -105,7 +108,12 @@ def load_training_state(path, optimizer, scheduler, streams, ema, device, args):
     if ema is not None:
         if state["ema"] is None:
             raise ValueError("Resume checkpoint has no EMA state.")
-        ema.update({k: v.to(device) for k, v in state["ema"].items()})
+        if ema.keys() != state["ema"].keys():
+            raise ValueError("Resume checkpoint EMA parameters differ from the model.")
+        # Copy into existing storage; building a second device-side EMA dict
+        # temporarily costs another full FP32 model during full-size resume.
+        for name, value in state["ema"].items():
+            ema[name].copy_(value)
     rank_state = torch.load(Path(path) / f"rank-{rank}.pt", map_location="cpu", weights_only=False)
     for key, stream in streams.items():
         stream.load_state_dict(rank_state["streams"][key])
