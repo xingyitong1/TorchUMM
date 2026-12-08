@@ -192,3 +192,30 @@ def test_uniform_endpoint_keeps_explicit_generation_loss_positions(monkeypatch):
         output = model(**data)
     assert output['mse'].shape[0] == len(data['mse_loss_indexes'])
     assert torch.isfinite(output['mse']).all()
+
+
+def test_full_width_flex_forward_backward_matches_dense_attention():
+    from torch.nn.functional import scaled_dot_product_attention
+    from ..attention import block_causal_rule, packed_attention_mask, flex_kernel_options
+    from .modeling.bagel.qwen2_navit import flex_attention
+    q = torch.randn(1, 28, 256, 128, device='cuda', dtype=torch.bfloat16, requires_grad=True)
+    k, v = [torch.randn(1, 4, 256, 128, device='cuda', dtype=torch.bfloat16, requires_grad=True)
+            for _ in range(2)]
+    mask_args = ([128, 128], [64, 64, 128], ['causal', 'full', 'full'])
+    mask = packed_attention_mask(*mask_args, device=q.device)
+    output = flex_attention(q, k, v, block_mask=mask, enable_gqa=True,
+                            kernel_options=flex_kernel_options(q))
+    upstream = torch.randn_like(output)
+    gradients = torch.autograd.grad(output, (q, k, v), upstream)
+    reference_inputs = [x.detach().float().requires_grad_() for x in (q, k, v)]
+    rule = block_causal_rule(*mask_args, device=q.device)
+    positions = torch.arange(256, device=q.device)
+    dense = rule(0, 0, positions[:, None], positions[None, :])
+    expected = scaled_dot_product_attention(reference_inputs[0],
+        reference_inputs[1].repeat_interleave(7, dim=1),
+        reference_inputs[2].repeat_interleave(7, dim=1), attn_mask=dense)
+    reference_gradients = torch.autograd.grad(expected, reference_inputs, upstream.float())
+    torch.testing.assert_close(output.float(), expected, rtol=0.03, atol=0.015)
+    for actual, reference in zip(gradients, reference_gradients):
+        assert torch.isfinite(actual).all()
+        torch.testing.assert_close(actual.float(), reference, rtol=0.03, atol=0.025)

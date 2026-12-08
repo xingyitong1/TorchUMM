@@ -4,6 +4,17 @@ import torch
 from torch.nn.attention.flex_attention import create_block_mask
 
 
+def flex_kernel_options(query):
+    """Fit 128-dim BAGEL backward tiles into SM86's 99 KiB shared memory.
+
+    PyTorch 2.5 picks A100 tiles for all Ampere GPUs; those require 128 KiB.
+    Keep native defaults on A100/H100 and for other head dimensions.
+    """
+    if query.shape[-1] == 128 and torch.cuda.get_device_capability(query.device) == (8, 6):
+        return dict(BLOCK_M1=32, BLOCK_N1=64, BLOCK_M2=64, BLOCK_N2=32)
+    return {}
+
+
 def block_causal_rule(sample_lens, split_lens, modes, *, device):
     """Text is causal; visual blocks are bidirectional and see earlier blocks.
 

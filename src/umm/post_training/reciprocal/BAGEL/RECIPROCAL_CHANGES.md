@@ -39,3 +39,9 @@ checkpoint directory, and explicitly missing resume paths fail instead of silent
 starting from scratch. Native data-status resume semantics are retained; no
 claim of exact RNG/buffer reconstruction or cross-topology optimizer resharding
 is made.
+
+Full pretrained GPU validation exposed a PyTorch 2.5 FlexAttention backward
+tile exceeding the RTX A6000 (SM86) shared-memory limit at head dimension 128.
+Only this device/head combination uses smaller backward tiles. A100/H100 retain
+native kernel defaults; attention masks, precision and loss definitions are
+unchanged. A regression checks both outputs and gradients against dense attention.

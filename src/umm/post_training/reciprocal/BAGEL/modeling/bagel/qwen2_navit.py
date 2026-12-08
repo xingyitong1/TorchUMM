@@ -35,6 +35,7 @@ from ..qwen2.configuration_qwen2 import Qwen2Config as _Qwen2Config
 from ..cache_utils.taylorseer import (
     cal_type, taylor_cache_init, derivative_approximation, taylor_formula,
 )
+from ....attention import flex_kernel_options
 
 
 torch._dynamo.config.cache_size_limit = 512
@@ -301,6 +302,7 @@ class PackedAttention(Qwen2Attention):
                 packed_value_states.unsqueeze(0), 
                 enable_gqa=True,
                 block_mask=attention_mask,
+                kernel_options=flex_kernel_options(packed_query_states),
             )
             end_index = packed_attn_output.shape[2] - pad_size
             packed_attn_output = packed_attn_output[0, :, :end_index, :]
@@ -490,6 +492,7 @@ class PackedAttentionMoT(Qwen2Attention):
                 packed_value_states.unsqueeze(0), 
                 enable_gqa=True,
                 block_mask=attention_mask,
+                kernel_options=flex_kernel_options(packed_query_states_),
             )
             end_index = packed_attn_output.shape[2] - pad_size
             packed_attn_output = packed_attn_output[0, :, :end_index, :]

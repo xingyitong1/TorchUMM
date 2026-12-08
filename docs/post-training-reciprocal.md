@@ -206,7 +206,7 @@ PYTHONPATH=src torchrun --standalone --nproc_per_node=4 -m \
   --output output/reciprocal/native-empty-ranks
 ```
 
-Validation on 2026-12-08: 33 tests passed. Disabled-method CE/MSE matched the
+Validation on 2026-12-08: 34 tests passed. Disabled-method CE/MSE matched the
 original BAGEL forward exactly on the tested packed inputs and random seed.
 AST comparisons verify that native sampling/group/epoch functions and argument
 dataclasses are unchanged; image transforms are byte-identical to the reference.
@@ -222,3 +222,62 @@ A relocated copy ran the native four-GPU trainer with all `umm` imports blocked.
 These are small-model correctness/integration checks, not evidence of full-size
 training convergence or an efficiency improvement over native BAGEL. Logs are
 under `output/reciprocal/native-restore/` and `output/reciprocal/native-empty-ranks.log`.
+
+For a full pretrained forward/backward diagnostic without allocating Adam/EMA:
+
+```bash
+BAGEL_EXAMPLE_DATA=output/reciprocal/bagel_example PYTHONPATH=src \
+  torchrun --standalone --nproc_per_node=4 -m \
+  umm.post_training.reciprocal.BAGEL.train.validate_pretrained \
+  --model-path pretrained_models/BAGEL-7B-MoT \
+  --dataset-config src/umm/post_training/reciprocal/BAGEL/data/configs/validation.yaml \
+  --output output/reciprocal/full-gpu-validation/results.json
+```
+
+This uses native data packing, FSDP mixed precision and activation checkpointing,
+with FP32 parameter/gradient shards. It checks the mixed CE/MSE/semantic backward
+followed by accumulated G2U backward, then isolates generation and G2U gradients
+to verify branch-local encoder freezing. Loading materializes full FP32 weights
+only on rank zero before the native FSDP broadcast. The JSON explicitly records
+zero optimizer updates: this diagnostic does not establish optimizer/resume
+correctness or full training convergence. The validation data YAML lowers image
+resolutions independently of the production recipe.
+
+The full pretrained diagnostic passed on four RTX A6000 GPUs (PyTorch 2.5.1,
+CUDA 12.4) with 14,658,519,904 parameters including the added heads. Across the
+first mixed pack, globally averaged CE/image/semantic/G2U losses were
+0.845629/0.752711/8.850203/0.267355; all checked gradients were finite.
+Generation-only gradients were exactly zero for SigLIP and the connector.
+Isolated G2U gradient norms were 0.009996 for SigLIP, 0.000667 for the connector,
+0.013446 for the language layers and 0.142182 for predictor blocks. The predictor
+targets had 14,336 channels (four 3,584-wide layer outputs), and the vision encoder
+processed exactly the retained 25% of paired image patches in the G2U forward.
+Peak allocated memory was 33.83 GiB per GPU; allocator reservation reached
+46.63 GiB on the larger-memory cards. Logs/results are in
+`output/reciprocal/full-gpu-validation/`.
+
+The first run exposed a real SM86 FlexAttention backward failure: the default
+128-dimensional-head kernel required 131,074 bytes of shared memory, exceeding
+the device's 101,376-byte limit. Smaller backward tiles fix this case; a new
+regression compares both output and gradients to FP32 dense attention. A100/H100
+continue to use native defaults.
+
+The native trainer was additionally exercised on a 3.47B-parameter checkpoint
+retaining the first four pretrained language layers, the original 3,584 hidden
+width, the complete SigLIP/VAE/tokenizer and the production-size predictor.
+Four GPUs ran two AdamW/EMA updates with two microbatches per update, native
+CE reweighting and official example data. After process exit, automatic resume
+loaded `0000001`, continued at step index 2 with nonzero per-worker data offsets,
+and saved `0000002` after the third update. The raw/EMA models, four optimizer
+shards, scheduler and data-status files use the native checkpoint format.
+Both checkpoints' four optimizer shards were audited: all moments were finite
+FP32 tensors, and optimizer/scheduler counters advanced from 2 to 3. Representative
+parameters from both experts, SigLIP, connector and the new heads changed after
+resume; their saved EMA values matched the update formula. Data status advanced.
+See `native-train.log`, `native-resume.log` and `native-checkpoint-audit.json` in
+the validation output directory.
+
+Full 14.66B native Adam/EMA training was not run on these four GPUs: FP32
+parameters, gradients, two Adam moments and EMA alone require approximately
+273 GiB before activations. This is a validation-resource estimate, not a
+restriction in the trainer or a change to the eight-GPU production recipe.
