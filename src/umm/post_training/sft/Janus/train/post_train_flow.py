@@ -38,9 +38,10 @@ class FlowArguments:
     resume_from: str | None = None
     image_size: int = 384
     max_length: int = 4096
-    generation_batch_size: int = 1
-    understanding_batch_size: int = 1
-    gradient_accumulation_steps: int = 1
+    # H100 80 GB starting budget, shared with the repository example config.
+    generation_batch_size: int = 4
+    understanding_batch_size: int = 4
+    gradient_accumulation_steps: int = 4
     sync_each_microbatch: bool = False
     total_steps: int = 1000
     lr: float = 2e-5

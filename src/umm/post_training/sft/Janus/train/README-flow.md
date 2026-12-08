@@ -100,8 +100,10 @@ huggingface-cli download stabilityai/sdxl-vae --local-dir pretrained_models/sdxl
 PYTHONPATH=src python -m umm.cli.main train --config configs/posttrain/janus_flow_sft.yaml
 ```
 
-配置默认四卡，可将 `train.torchrun.nproc_per_node` 改为 8，或设置 `nnodes`、
-`node_rank`、`master_addr`、`master_port` 多机启动。当前使用 DDP，每卡持有完整模型和
+配置以单机 **8 × H100 80 GB** 为默认预算：每卡生成和理解的 microbatch 均为 4，
+梯度累积 4 次。独立脚本的参数默认值与之相同，GPU 数由启动器指定。
+设置 `nnodes`、`node_rank`、`master_addr`、`master_port` 可以多机启动，checkpoint 路径
+需要所有 rank 可访问。当前使用 DDP，每卡持有完整模型和
 优化器，不进行 FSDP/ZeRO 分片；FP32 master 参数与 AdamW 状态、BF16 计算、可选 EMA。
 两任务分别 forward/backward，不同时保留两套计算图；LLM 和 SigLIP 使用非重入式
 activation checkpointing。梯度累积按 microbatch 计数，`total_steps` 指 optimizer update。
@@ -109,23 +111,56 @@ activation checkpointing。梯度累积按 microbatch 计数，`total_steps` 指
 DDP 在各任务的最后一个累积 microbatch 同步梯度，其余使用 `no_sync()`；不会为每个
 microbatch 重复 all-reduce。两种任务切换时保留独立的同步边界。
 `sync_each_microbatch=true` 改为每个 microbatch 同步，用额外通信换取较低梯度存储峰值。
-四卡示例配置开启此选项：完整模型、FP32 AdamW 和 GPU EMA 在 48 GB 卡上使用
-`no_sync()` 累积时，第二步会因新增梯度存储溢出。显存更大的 GPU 可以关闭此选项。
+H100 默认关闭此选项，保留 `no_sync()` 的通信收益。A6000 验证显式开启此选项：
+完整模型、FP32 AdamW 和 GPU EMA 在验证机器上使用 `no_sync()` 累积时，第二步会因
+新增梯度存储溢出。这是小显存机器的验证设置，不是 H100 的默认训练策略。
 训练日志记录全局生成/理解记录数、有效答案 token 数、各数据流 epoch/offset（rank 0）、
 单步耗时及各 rank 最大的 CUDA 分配/保留显存。
 
 每个 update 的生成样本数为 `world_size * generation_batch_size * gradient_accumulation_steps`，
 理解样本数同理；dataset 末批可能较小，DistributedSampler 会补齐 rank 样本数。
+因此 H100 默认每步 **128 条生成 + 128 条理解 = 256 条记录**，任务采样比例仍为 1:1。
+相比此前四卡、每任务 microbatch 1、累积 4 的示例，全局 batch 从 32 增至 256；这会改变
+每步数据量和固定步数下的数据暴露量，不能把它当作纯硬件替换。`total_steps=1000`、
+`warmup_steps=100` 和 `lr=2e-5` 仍是示例训练计划，需要按真实数据和训练目标确定。
 只训练生成时将 `understanding_data` 设为空字符串；只训练理解时将 `generation_data`
 设为空字符串（不会加载 VAE）。
+
+### H100 上需要调整的内容
+
+- 必填权重、VAE、数据和输出路径；GPU 数或节点数不同则修改启动器配置。
+- 保留 BF16 计算、FP32 参数/AdamW、GPU EMA、`deterministic=false` 和 SDPA。
+  EMA 原地恢复和采样/显存统计在 H100 上同样适用。
+- 默认保留 activation checkpointing，为长答案和多图样本留出显存。到 H100 后先测包含
+  优化器状态的多步训练，观察 `peak_allocated_gib`、`peak_reserved_gib` 和单步耗时，再考虑
+  增大 microbatch 或关闭重计算；当前没有 H100 实测，不能保证它是最快或最大 batch。
+- 调整 microbatch 时，相应调整累积次数以控制全局 batch。例如八卡上每任务
+  `batch_size=4, accumulation=4` 与 `batch_size=8, accumulation=2` 都是每任务 128 条；
+  后一种需要额外显存，必须实测。十六卡用 `batch_size=4, accumulation=2` 也保持该预算。
+- 理解/生成比例和各项 loss 权重是训练配方，不按 GPU 型号自动修改。图片分辨率仍为
+  原生 384，不能因为 H100 显存更大就只改 `image_size`。
+- 四卡 A6000 的 checkpoint 迁移到八卡 H100 时，当前 `resume_from` 不支持变 world size
+  的完整续训；可以通过 `model_path` 加载模型权重并开始新任务。严格恢复要求相同 world
+  size 和训练配置，跨硬件也不承诺逐字节相同。
+
+在本机复现较小的四卡验证预算，用命令行覆盖 H100 默认值：
+
+```bash
+PYTHONPATH=src python -m umm.cli.main train --config configs/posttrain/janus_flow_sft.yaml \
+  --set train.torchrun.nproc_per_node=4 \
+  --set train.args.generation_batch_size=1 \
+  --set train.args.understanding_batch_size=1 \
+  --set train.args.gradient_accumulation_steps=2 \
+  --set train.args.sync_each_microbatch=true
+```
 
 独立迁移后，从复制的 `Janus/` 目录启动，无需安装 TorchUMM：
 
 ```bash
-python -m torch.distributed.run --standalone --nproc_per_node=4 train/post_train_flow.py \
+python -m torch.distributed.run --standalone --nproc_per_node=8 train/post_train_flow.py \
   --model_path /path/to/JanusFlow-1.3B --vae_path /path/to/sdxl-vae \
   --generation_data /path/to/generation.jsonl --understanding_data /path/to/understanding.jsonl \
-  --output_dir /path/to/output --gradient_accumulation_steps 4
+  --output_dir /path/to/output
 ```
 
 ## 保存、恢复和推理

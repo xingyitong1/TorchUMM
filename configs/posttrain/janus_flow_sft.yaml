@@ -1,5 +1,6 @@
 train:
   pipeline: janus_flow_sft
+  # Starting budget: one node with 8 x H100 80 GB; not an H100 throughput benchmark.
   # Paths in args are relative to this working directory.
   cwd: .
   script: src/umm/post_training/sft/Janus/train/post_train_flow.py
@@ -7,7 +8,7 @@ train:
   torchrun:
     nnodes: 1
     node_rank: 0
-    nproc_per_node: 4
+    nproc_per_node: 8
     master_addr: 127.0.0.1
     master_port: 29507
   args:
@@ -18,11 +19,12 @@ train:
     output_dir: output/janus_flow/sft
     image_size: 384
     max_length: 4096
-    generation_batch_size: 1
-    understanding_batch_size: 1
+    # Full batches: 8 ranks x 4 examples x 4 accumulation = 128 per task/update.
+    generation_batch_size: 4
+    understanding_batch_size: 4
     gradient_accumulation_steps: 4
-    # Lower gradient memory on 48 GB cards; set false on larger GPUs to reduce communication.
-    sync_each_microbatch: true
+    # Defer synchronization within each task to reduce communication on H100.
+    sync_each_microbatch: false
     total_steps: 1000
     lr: 2.0e-5
     warmup_steps: 100
