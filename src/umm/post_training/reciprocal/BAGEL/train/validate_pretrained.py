@@ -54,6 +54,8 @@ def main():
     parser.add_argument("--max-tokens", type=int, default=4096)
     parser.add_argument("--expected-tokens", type=int, default=2048)
     parser.add_argument("--semantic-offset", type=float, default=0.)
+    parser.add_argument("--train-generation-connector", action="store_true")
+    parser.add_argument("--train-generation-encoder", action="store_true")
     args = parser.parse_args()
     device = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(device)
@@ -61,7 +63,9 @@ def main():
     rank, world = dist.get_rank(), dist.get_world_size()
     set_seed(42 + rank)
     started = time.monotonic()
-    method = MethodConfig(semantic_offset=args.semantic_offset)
+    method = MethodConfig(semantic_offset=args.semantic_offset,
+                          freeze_generation_encoder=not args.train_generation_encoder,
+                          freeze_generation_connector=not args.train_generation_connector)
     raw, vae, tokenizer = build_model(args.model_path, method, materialize=rank == 0)
     count = sum(p.numel() for p in raw.parameters())
     if rank != 0:
@@ -131,7 +135,8 @@ def main():
         if phase == "mixed_training":
             assert main_grads["vision"] > 0 and main_grads["connector"] > 0
         else:
-            assert main_grads["vision"] == main_grads["connector"] == 0, main_grads
+            assert (main_grads["vision"] == 0) == method.freeze_generation_encoder, main_grads
+            assert (main_grads["connector"] == 0) == method.freeze_generation_connector, main_grads
             model.zero_grad(set_to_none=True)  # Isolate G2U gradients in this phase.
         del loss, output, mean, values
         seen = []

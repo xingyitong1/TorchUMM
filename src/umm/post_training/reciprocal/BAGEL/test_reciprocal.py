@@ -16,7 +16,7 @@ def tiny_model(device="cuda", backend="flex"):
                       num_attention_heads=4, num_key_value_heads=2, vocab_size=128,
                       layer_module="Qwen2MoTDecoderLayer", qk_norm=True, freeze_und=False,
                       tie_word_embeddings=False)
-    vit = SiglipVisionConfig(hidden_size=64, intermediate_size=128, num_hidden_layers=2,
+    vit = SiglipVisionConfig(hidden_size=48, intermediate_size=128, num_hidden_layers=2,
                              num_attention_heads=4, image_size=56, patch_size=14, rope=False)
     language = Qwen2ForCausalLM(llm)
     config = BagelConfig(llm_config=llm, vit_config=vit, vae_config=SimpleNamespace(downsample=8, z_channels=4),
@@ -95,7 +95,7 @@ def test_native_mixed_forward_and_branch_gradient_routing():
     hook.remove()
     assert seen == [18]  # 10 paired T2I patches + 8 full VQA patches, encoded once.
     assert len(losses['ce']) == 5
-    assert losses['semantic'].shape == (10, 64)
+    assert losses['semantic'].shape == (10, 48)
     assert all(not x.requires_grad for x in losses['teacher']['targets'])
     (losses['mse'].mean() + losses['semantic'].mean()).backward()
     assert grad_sum(model.vit_model) == grad_sum(model.connector) == 0
@@ -122,6 +122,7 @@ def test_native_mixed_forward_and_branch_gradient_routing():
 def test_generation_unfreeze_ablation_and_empty_pair_auxiliary():
     model, data = tiny_model(), native_batch()
     model.method.freeze_generation_encoder = False
+    model.method.freeze_generation_connector = False
     with torch.autocast('cuda', dtype=torch.bfloat16):
         losses = model(**data)
     (losses['mse'].mean() + losses['semantic'].mean()).backward()
@@ -134,6 +135,83 @@ def test_generation_unfreeze_ablation_and_empty_pair_auxiliary():
     assert losses['semantic'].shape[0] == 0 and losses['teacher'] is None
     assert auxiliary['g2u'][0].item() == 0 and auxiliary['g2u'][1] == 0
     auxiliary['g2u'][0].backward()
+
+
+@pytest.mark.parametrize('freeze_encoder', [True, False])
+@pytest.mark.parametrize('freeze_connector', [True, False])
+def test_generation_encoder_and_connector_freezes_are_independent(freeze_encoder, freeze_connector):
+    model, data = tiny_model(), native_batch()
+    model.method.freeze_generation_encoder = freeze_encoder
+    model.method.freeze_generation_connector = freeze_connector
+    with torch.autocast('cuda', dtype=torch.bfloat16):
+        losses = model(**data)
+    (losses['mse'].mean() + losses['semantic'].mean()).backward()
+    assert (grad_sum(model.vit_model) == 0) == freeze_encoder
+    assert (grad_sum(model.connector) == 0) == freeze_connector
+    assert grad_sum(model.semantic_head) > 0
+
+
+@pytest.mark.parametrize('logit', [float('-inf'), 0., float('inf')])
+def test_noise_is_added_before_connector_and_target_is_siglip_velocity(monkeypatch, logit):
+    import importlib
+    module = importlib.import_module(Bagel.__module__)
+    real_corrupt = module.corrupt
+    model, data = tiny_model(), native_batch(count=1)
+    data['packed_timesteps'].fill_(logit)
+    vit, connector_inputs, predictions = [], [], []
+    hooks = [
+        model.vit_model.register_forward_hook(lambda m,a,o: vit.append(o.detach())),
+        model.connector.register_forward_pre_hook(lambda m,a: connector_inputs.append(a[0].detach())),
+        model.semantic_head.register_forward_hook(lambda m,a,o: predictions.append(o.detach())),
+    ]
+    monkeypatch.setattr(module, 'corrupt', lambda clean, time: real_corrupt(clean, time, noise=torch.ones_like(clean)))
+    with torch.autocast('cuda', dtype=torch.bfloat16):
+        losses = model(**data)
+    for hook in hooks:
+        hook.remove()
+    assert len(vit) == len(connector_inputs) == 1
+    count = data['vit_token_seqlens'][0].item()
+    clean = vit[0][:count]
+    time = torch.tensor(logit).sigmoid().item()
+    torch.testing.assert_close(connector_inputs[0][:count], (1 - time) * clean + time)
+    torch.testing.assert_close(connector_inputs[0][count:], vit[0][count:], rtol=0, atol=0)
+    assert model.semantic_dim == 48 and model.hidden_size == 64
+    expected = (predictions[0].float() - (torch.ones_like(clean) - clean).float()).square()
+    torch.testing.assert_close(losses['semantic'], expected)
+
+
+@pytest.mark.parametrize('shift', [1., 3.])
+def test_paired_times_reuse_native_worker_timesteps_and_shift(shift):
+    model, data = tiny_model(), native_batch()
+    model.timestep_shift = shift
+    semantic_times, image_times = [], []
+    hs = model.semantic_time_embedder.register_forward_pre_hook(lambda m,a: semantic_times.append(a[0].detach()))
+    hz = model.time_embedder.register_forward_pre_hook(lambda m,a: image_times.append(a[0].detach()))
+    progress = data['packed_timesteps'].sigmoid()
+    expected = shift * progress / (1 + (shift - 1) * progress)
+    with torch.autocast('cuda', dtype=torch.bfloat16):
+        model(**data)
+    hs.remove()
+    hz.remove()
+    torch.testing.assert_close(image_times[0], expected, rtol=0, atol=0)
+    torch.testing.assert_close(semantic_times[0], expected[[0, 4]], rtol=0, atol=0)
+
+
+def test_joint_sampling_projects_siglip_state_and_returns_siglip_velocity():
+    from .inferencer import generate
+    model = tiny_model()
+    seen = []
+    hook = model.connector.register_forward_pre_hook(lambda m,a: seen.append(a[0].shape[-1]))
+    class Tokenizer:
+        def encode(self, *args, **kwargs):
+            return [5, 6]
+    class VAE:
+        def decode(self, latent):
+            return torch.zeros(1, 3, 32, 32, device=latent.device)
+    image = generate(model, VAE(), Tokenizer(), 'hello', height=32, width=32,
+                     vit_edge=28, steps=2, cfg_scale=2.)
+    hook.remove()
+    assert image.size == (32, 32) and seen == [48, 48]
 
 
 def test_native_causal_mask_prevents_vae_to_semantic_leakage():

@@ -58,7 +58,9 @@ train:
     predictor_width: 384
     predictor_depth: 10
     predictor_heads: 12
+    semantic_space: siglip
     freeze_generation_encoder: true
+    freeze_generation_connector: true
     semantic_offset: 0.0
     time_distribution: logit_normal
     semantic_loss_weight: 1.0

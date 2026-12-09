@@ -22,6 +22,7 @@ from torch.distributed.fsdp.wrap import transformer_auto_wrap_policy
 from safetensors.torch import load_file, save_file
 
 from ...predictor import PredictorBlock
+from ...config import MethodConfig
 
 from ..modeling.bagel.modeling_utils import MLPconnector, TimestepEmbedder, PositionEmbedding
 from ..modeling.bagel.qwen2_navit import (
@@ -165,6 +166,10 @@ class FSDPCheckpoint:
         if resume_from is not None and not os.path.isdir(resume_from):
             raise FileNotFoundError(f"Requested BAGEL checkpoint not found: {resume_from}")
         if resume_from is not None and os.path.exists(resume_from):
+            metadata_path = os.path.join(resume_from, "reciprocal_config.json")
+            if os.path.isfile(metadata_path):
+                with open(metadata_path) as stream:
+                    MethodConfig.from_checkpoint(json.load(stream)["method"])
             logger.info(f"Loading checkpoint from {resume_from}.")
             if resume_from_ema:
                 model_state_dict_path = os.path.join(resume_from, f"ema.safetensors")

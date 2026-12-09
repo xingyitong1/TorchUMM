@@ -14,6 +14,7 @@ import math
 import numpy as np
 import torch
 from torch import nn
+from torch.nn import functional as F
 from transformers.activations import ACT2FN
 
 # --------------------------------------------------------
@@ -117,7 +118,17 @@ class MLPconnector(nn.Module):
         self.fc1 = nn.Linear(in_dim, out_dim)
         self.fc2 = nn.Linear(out_dim, out_dim)
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(self, hidden_states: torch.Tensor, frozen_tokens=None) -> torch.Tensor:
+        if frozen_tokens is not None:
+            # Freeze parameters for U2G rows only; keep input gradients so the
+            # independent SigLIP-unfreeze ablation can backpropagate through us.
+            # Both paths run inside one FSDP/checkpoint-wrapped connector call.
+            trainable = self.fc2(self.activation_fn(self.fc1(hidden_states[~frozen_tokens])))
+            frozen = F.linear(hidden_states[frozen_tokens], self.fc1.weight.detach(), self.fc1.bias.detach())
+            frozen = F.linear(self.activation_fn(frozen), self.fc2.weight.detach(), self.fc2.bias.detach())
+            result = trainable.new_empty((len(hidden_states), self.fc2.out_features))
+            result[~frozen_tokens], result[frozen_tokens] = trainable, frozen
+            return result
         hidden_states = self.fc1(hidden_states)
         hidden_states = self.activation_fn(hidden_states)
         hidden_states = self.fc2(hidden_states)

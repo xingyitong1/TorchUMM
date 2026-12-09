@@ -31,8 +31,10 @@ schedulers, FSDP, EMA, logs and `FSDPCheckpoint`.
    formats and group sampling are retained; new tokens count towards packing budgets.
 2. One native packed forward computes CE, VAE velocity MSE and semantic velocity
    MSE. Paired semantic tokens follow the generation expert. Only the generation
-   feature slices are stopped after SigLIP + connector, retaining VQA gradients
-   in the same packed encoder pass. Text, semantic and VAE blocks retain the
+   feature slices are stopped after SigLIP, corrupted there, then projected by
+   the connector, retaining VQA gradients in the same packed encoder pass.
+   The connector's U2G parameter gradients have their own freeze switch.
+   Text, semantic and VAE blocks retain the
    native full/noise/causal attention rules.
 3. The generation pass captures detached VAE-token states at the configured layers.
    One extra masked understanding forward on those same T2I images computes G2U.
@@ -47,6 +49,20 @@ The objective adds `method.semantic_loss_weight * L_semantic` and
 false` disables the additions for a native CE/MSE baseline. Other native dataset
 families retain their existing sequence plans and objectives; the new pairing
 is enabled only for the T2I group.
+
+`freeze_generation_encoder: true` freezes SigLIP for U2G, and the independent
+`freeze_generation_connector: true` freezes connector parameters for U2G.
+Both defaults are true. Set only the latter to false to train the U2G connector
+while keeping SigLIP frozen. VQA and G2U remain trainable under both switches.
+The connector uses detached parameter views for frozen token rows, preserving
+input gradients if SigLIP is unfrozen; it never toggles `requires_grad` or adds
+another FSDP-wrapped connector call. Each token is projected once.
+
+For full BAGEL the semantic state is 1152-dimensional, and the velocity head
+maps 3584-dimensional backbone states to 1152 dimensions. Both training and
+generation follow `SigLIP-space noisy state -> connector -> time/position
+embeddings -> backbone -> SigLIP-space velocity`. This does not change G2U's
+backbone-layer target dimensions.
 
 ### Attention and geometry
 
@@ -75,7 +91,12 @@ The default predictor follows [RepFlow, Appendix C.2](https://arxiv.org/html/260
 and timestep embeddings, and masked-position Smooth L1 (`beta=1`). These are
 configurable starting values, not validated optimal BAGEL hyperparameters.
 
-We retain BAGEL's time convention:
+Default training reuses BAGEL's actual worker-sampled Gaussian logit for each
+generated image/block: `a ~ N(0, 1)`, `u = sigmoid(a)`. It then applies the native
+shift `t = shift * u / (1 + (shift - 1) * u)`, controlled by
+`train.args.timestep_shift` (default 1). Paired semantic and VAE streams share
+this time by default, with independent standard Gaussian noise tensors. All
+patches of one image share its time. We retain BAGEL's time convention:
 
 ```
 x_t = (1-t) * x_clean + t * noise
@@ -95,10 +116,12 @@ t_semantic = clamp(r - delta, 0, 1)
 t_image = clamp(r, 0, 1)
 ```
 
-An optional BAGEL timestep shift applies to both times. Use `uniform` sampling
+The native BAGEL timestep shift applies to both times. Use `uniform` sampling
 to match SFD's extended-interval recipe; `logit_normal` is the synchronous BAGEL
 starting recipe. In the asynchronous ablation, the predictor receives both
-times. Sampling integrates each stream with its **own time difference**, so held
+times. The two-stream sampler extends BAGEL's single-state sampling: it starts
+each stream from independent Gaussian noise and traverses a descending shifted
+time grid. Sampling integrates each stream with its **own time difference**, so held
 streams do not move. Euler and Heun are implemented. Only the noise trajectory
 is borrowed from SFD; no SemVAE or REPA term is introduced.
 
@@ -190,10 +213,31 @@ PYTHONPATH=src python -m umm.cli.main infer \
 The default is `ema.safetensors`; `checkpoint_file: model.safetensors` selects
 raw weights. Generation jointly samples both streams from noise, while VQA
 uses complete images and the saved native VQA transform. The older experimental
-DCP snapshots remain readable for inference only; native training does not write
-or automatically resume their optimizer state.
+DCP snapshots and earlier native reciprocal checkpoints used post-connector
+denoising. Those checkpoints cannot directly resume the SigLIP-space objective
+or use its sampler: the new semantic head has a different output width and the
+flow state has changed meaning. Native checkpoints record
+`method.semantic_space: siglip`; loading incompatible reciprocal metadata fails
+explicitly. Original BAGEL checkpoints remain valid initial weights.
 
 ## Verification
+
+The 2026-12-09 SigLIP-space revision passed 46 tests, including independent
+encoder/connector gradient switches, pre-connector noise endpoints/velocity
+targets, unchanged native logit-normal times and shift, and joint sampling with
+different encoder/backbone widths. Four-rank FSDP tests cover empty-pair ranks,
+activation checkpointing, EMA arithmetic and checkpoint restoration with the
+connector frozen, and HYBRID_SHARD with the U2G connector trainable. A separate
+four-rank case unfreezes SigLIP through the frozen connector.
+
+The native trainer ran two updates and resumed for a third with a 48-channel
+SigLIP and 64-channel backbone, using official example data, tokenizer and VAE.
+SigLIP was frozen for U2G while the connector was trainable. The checkpoint
+retained the independent switches and the 64-to-48 semantic head; EMA-based joint
+generation and VQA inference passed. Logs are in
+`output/reciprocal/siglip-noise-validation/`. This revision was GPU-tested with
+small models; the full-weight measurements below are historical results from
+the preceding post-connector objective, not a full-weight rerun of this change.
 
 ```bash
 PYTHONPATH=src python -m pytest \

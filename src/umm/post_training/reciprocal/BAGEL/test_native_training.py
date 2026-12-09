@@ -56,3 +56,11 @@ def test_restored_checkpoint_request_never_silently_starts_scratch(tmp_path):
         FSDPCheckpoint.try_load_ckpt(str(tmp_path/'missing'), None, None)
     with pytest.raises(FileNotFoundError):
         FSDPCheckpoint.try_load_train_state(str(tmp_path/'missing'), None, None, None)
+
+
+def test_old_connector_space_checkpoint_is_rejected_before_loading_weights(tmp_path):
+    import json
+    from .train.fsdp_utils import FSDPCheckpoint
+    (tmp_path / 'reciprocal_config.json').write_text(json.dumps({'method': {'enabled': True}}))
+    with pytest.raises(ValueError, match='connector-space'):
+        FSDPCheckpoint.try_load_ckpt(str(tmp_path), None, None)

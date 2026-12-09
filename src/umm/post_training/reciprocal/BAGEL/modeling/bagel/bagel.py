@@ -111,7 +111,8 @@ class Bagel(PreTrainedModel):
         self.native_text_dropout = True
         self.schedule = JointSchedule(method.semantic_offset, method.timestep_shift)
         self.semantic_time_embedder = TimestepEmbedder(self.hidden_size)
-        self.semantic_head = nn.Linear(self.hidden_size, self.hidden_size)
+        self.semantic_dim = self.vit_hidden_size if config.visual_und else self.hidden_size
+        self.semantic_head = nn.Linear(self.hidden_size, self.semantic_dim)
         nn.init.zeros_(self.semantic_head.weight)
         nn.init.zeros_(self.semantic_head.bias)
         self.g2u_predictor = MaskedPredictor(
@@ -196,7 +197,8 @@ class Bagel(PreTrainedModel):
         sem_pos = self.vit_pos_embed(torch.cat(batch["vit_positions"])).split([len(x) for x in semantic])
         image_pos = self.latent_pos_embed(torch.cat(batch["latent_positions"])).split([len(x) for x in image])
         image_input = self.vae2llm(torch.cat(image)).split([len(x) for x in image])
-        for j, (s, z, caption) in enumerate(zip(semantic, image_input, batch["captions"])):
+        semantic_input = self.connector(torch.cat(semantic)).split([len(x) for x in semantic])
+        for j, (s, z, caption) in enumerate(zip(semantic_input, image_input, batch["captions"])):
             if caption or not self.native_text_dropout:
                 builder.text(caption, embed)
             sem_indexes.append(builder.image(s + st[j] + sem_pos[j], embed, generation=True))
@@ -334,14 +336,10 @@ class Bagel(PreTrainedModel):
                 cu_seqlens=cu_seqlens,
                 max_seqlen=max_seqlen,
             )
-            packed_vit_token_embed = self.connector(packed_vit_token_embed)
-            semantic_clean = [packed_vit_token_embed[vit_offsets[i]:vit_offsets[i + 1]] for i, _ in pairs]
-            if self.method.freeze_generation_encoder:
-                semantic_clean = [x.detach() for x in semantic_clean]
-
             vit_token_pos_emb = self.vit_pos_embed(packed_vit_position_ids)
-            packed_vit_token_embed = packed_vit_token_embed + vit_token_pos_emb
-            packed_sequence[packed_vit_token_indexes] = packed_vit_token_embed
+            if not active:
+                packed_vit_token_embed = self.connector(packed_vit_token_embed)
+                packed_sequence[packed_vit_token_indexes] = packed_vit_token_embed + vit_token_pos_emb
 
         if self.config.visual_gen:
             p = self.latent_patch_size
@@ -377,11 +375,27 @@ class Bagel(PreTrainedModel):
             # A call even on ranks without T2I pairs keeps FSDP module order aligned.
             semantic_time_embeds = self.semantic_time_embedder(semantic_times)
             semantic_targets = []
-            for n, ((i, _), clean, indexes) in enumerate(zip(pairs, semantic_clean, semantic_indexes)):
+            connector_input = packed_vit_token_embed.clone()
+            semantic_mask = torch.zeros(len(connector_input), dtype=torch.bool, device=connector_input.device)
+            for n, (i, _) in enumerate(pairs):
+                start, end = vit_offsets[i:i + 2]
+                clean = packed_vit_token_embed[start:end]
+                if self.method.freeze_generation_encoder:
+                    clean = clean.detach()
                 noisy, target = corrupt(clean, semantic_times[n])
-                packed_sequence[indexes] = noisy.to(packed_sequence.dtype) + semantic_time_embeds[n] + vit_token_pos_emb[vit_offsets[i]:vit_offsets[i + 1]]
+                connector_input[start:end] = noisy
+                semantic_mask[start:end] = True
                 semantic_targets.append(target.detach())
-            semantic_target = torch.cat(semantic_targets) if pairs else packed_sequence.new_empty((0, self.hidden_size))
+            # VQA keeps clean SigLIP features. Paired T2I features are corrupted
+            # in SigLIP space, then projected in this single mixed connector call.
+            packed_vit_token_embed = self.connector(
+                connector_input,
+                frozen_tokens=semantic_mask if self.method.freeze_generation_connector else None,
+            )
+            packed_sequence[packed_vit_token_indexes] = packed_vit_token_embed + vit_token_pos_emb
+            for n, indexes in enumerate(semantic_indexes):
+                packed_sequence[indexes] = packed_sequence[indexes] + semantic_time_embeds[n]
+            semantic_target = torch.cat(semantic_targets) if pairs else packed_sequence.new_empty((0, self.semantic_dim))
 
         extra_inputs = {}
         if self.use_moe:

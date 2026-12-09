@@ -8,6 +8,15 @@ from .flow import JointSchedule, corrupt, sample_joint
 from .predictor import MaskedPredictor, resize_teacher, visible_patch_indexes
 
 
+def test_checkpoint_semantic_space_is_explicit():
+    from dataclasses import asdict
+    from .config import MethodConfig
+    method = MethodConfig()
+    assert MethodConfig.from_checkpoint(asdict(method)) == method
+    with pytest.raises(ValueError, match='connector-space'):
+        MethodConfig.from_checkpoint({})
+
+
 def test_generation_mask_blocks_reverse_leakage_and_cross_sample_attention():
     rule = block_causal_rule([9, 5], [3, 2, 4, 2, 1, 2], ["causal", "full", "full"] * 2, device="cpu")
     q = torch.arange(14)[:, None]

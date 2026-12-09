@@ -24,6 +24,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--output', required=True)
     parser.add_argument('--shard-size', type=int)
+    parser.add_argument('--train-generation-connector', action='store_true')
+    parser.add_argument('--train-generation-encoder', action='store_true')
     args = parser.parse_args()
     device = int(os.environ['LOCAL_RANK'])
     torch.cuda.set_device(device)
@@ -31,6 +33,8 @@ def main():
     rank, world = dist.get_rank(), dist.get_world_size()
     torch.manual_seed(42 + rank)
     raw = tiny_model(None).float()
+    raw.method.freeze_generation_connector = not args.train_generation_connector
+    raw.method.freeze_generation_encoder = not args.train_generation_encoder
     method = asdict(raw.method)
     shards = args.shard_size or world
     config = FSDPConfig('HYBRID_SHARD' if args.shard_size else 'FULL_SHARD',

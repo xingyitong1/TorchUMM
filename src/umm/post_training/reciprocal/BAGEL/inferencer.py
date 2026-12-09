@@ -36,7 +36,7 @@ def generate(model, vae, tokenizer, prompt, *, height=512, width=512, vit_edge=4
     zg = height // stride, width // stride
     sg = tuple(max(1, round(n / max(height, width) * vit_edge / model.vit_patch_size)) for n in (height, width))
     generator = torch.Generator(device=device).manual_seed(seed)
-    semantic = torch.randn(sg[0] * sg[1], model.hidden_size, generator=generator, device=device)
+    semantic = torch.randn(sg[0] * sg[1], model.semantic_dim, generator=generator, device=device)
     latent = torch.randn(zg[0] * zg[1], model.patch_latent_dim, generator=generator, device=device)
     captions = [tokenizer.encode(prompt, add_special_tokens=False)]
     if cfg_scale != 1:
@@ -73,7 +73,7 @@ class InterleaveInferencer:
         native_recipe = checkpoint / "reciprocal_config.json"
         if native_recipe.exists():
             saved = json.loads(native_recipe.read_text())
-            method = MethodConfig(**saved["method"])
+            method = MethodConfig.from_checkpoint(saved["method"])
             if not method.enabled:
                 raise ValueError("This is a native-baseline checkpoint; use the ordinary BAGEL inference adapter")
             weights = checkpoint / cfg.get("checkpoint_file", "ema.safetensors")
@@ -83,9 +83,10 @@ class InterleaveInferencer:
             )
             self.vit_transform_args = saved["datasets"]["t2i_pretrain"]["vit_image_transform_args"]
         elif (checkpoint / "complete.json").exists():
-            # Read pre-native-restoration checkpoints; new training never writes DCP.
+            # Validate semantic space before reading legacy DCP containers.
+            # Historical post-connector checkpoints are rejected here.
             saved = json.loads((checkpoint / "config.json").read_text())
-            method = MethodConfig(**saved.get("method", {}))
+            method = MethodConfig.from_checkpoint(saved.get("method", {}))
             self.model, self.vae, self.tokenizer = build_model(cfg.get("model_path", saved["model_path"]), method, dtype=torch.bfloat16)
             self.model.native_text_dropout = False
             state = {"model": self.model.state_dict()}

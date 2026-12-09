@@ -39,7 +39,9 @@ class MethodConfig:
     predictor_width: int = 384
     predictor_depth: int = 10
     predictor_heads: int = 12
-    freeze_generation_encoder: bool = True
+    semantic_space: str = "siglip"
+    freeze_generation_encoder: bool = True  # SigLIP only, in the U2G branch.
+    freeze_generation_connector: bool = True  # VQA/G2U retain their gradients.
     semantic_offset: float = 0.0
     timestep_shift: float = 1.0
     time_distribution: str = "logit_normal"
@@ -50,6 +52,8 @@ class MethodConfig:
     attention_backend: str = "flex"
 
     def __post_init__(self):
+        if self.semantic_space != "siglip":
+            raise ValueError("Reciprocal denoises SigLIP features before the connector")
         self.target_layers = tuple(self.target_layers)
         if not self.target_layers or len(set(self.target_layers)) != len(self.target_layers) or min(self.target_layers) < 0:
             raise ValueError("target_layers must contain distinct, non-negative block indices")
@@ -61,3 +65,12 @@ class MethodConfig:
             raise ValueError("time_distribution must be logit_normal or uniform")
         if any(w < 0 for w in (self.semantic_loss_weight, self.image_loss_weight, self.g2u_loss_weight, self.ce_loss_weight)):
             raise ValueError("Loss weights must be non-negative")
+
+    @classmethod
+    def from_checkpoint(cls, values):
+        if values.get("enabled", True) and values.get("semantic_space") != "siglip":
+            raise ValueError(
+                "This reciprocal checkpoint uses the old connector-space denoising objective. "
+                "It cannot resume SigLIP-space training/inference; initialize from original BAGEL weights."
+            )
+        return cls(**values)

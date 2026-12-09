@@ -27,6 +27,25 @@ additional masked understanding forward uses stopped features from the paired
 T2I images for G2U. VQA stays in the main packed forward with complete images.
 Both backwards finish before the native optimizer and EMA update.
 
+U2G corrupts the **SigLIP output before the connector**. Its velocity target and
+sampling state live in SigLIP space (1152 channels in full BAGEL); the connector
+projects the noisy tokens into the 3584-channel backbone. Time and position
+embeddings are added after projection. Two independent branch-local switches are
+available in `train.method`:
+
+```yaml
+semantic_space: siglip
+freeze_generation_encoder: true    # Stop U2G gradients into SigLIP.
+freeze_generation_connector: true  # Set false to train connector with U2G.
+```
+
+Both default to frozen for U2G. VQA and G2U still train SigLIP and the connector.
+A frozen U2G connector preserves input gradients when the SigLIP-unfreeze
+ablation is enabled. Neither switch changes module `requires_grad` during a
+forward. Native worker-sampled logit-normal times, timestep shift and linear
+flow corruption remain the default; the two streams share time and use
+independent Gaussian noise.
+
 ## Launch
 
 From the TorchUMM root, in the BAGEL environment:
@@ -79,8 +98,12 @@ added method configuration. Directory names retain native zero-based step IDs:
 Resume optimizer/data progress with the native `resume_from`, `auto_resume`,
 `resume_model_only` and `finetune_from_ema` options. Full optimizer resume needs
 compatible native sharding; changing topology can use model-only fine-tuning.
-The previous DCP checkpoints are still readable for inference, but are not
-native training-resume checkpoints.
+Checkpoints explicitly record `method.semantic_space: siglip`. Older reciprocal
+checkpoints trained with noise after the connector (including the earlier DCP
+experiments) cannot resume this changed objective or use the new sampler. They
+are rejected explicitly, even if a small model's two feature widths happen to
+match. Start this version from original BAGEL weights or a new SigLIP-space
+reciprocal checkpoint.
 
 Inference defaults to EMA weights and keeps base config/tokenizer/VAE files
 separate via `model_path`:

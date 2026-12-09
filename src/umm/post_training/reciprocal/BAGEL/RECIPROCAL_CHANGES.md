@@ -17,8 +17,13 @@ CE reweighting option, AdamW/schedulers, EMA update, logging and data-status log
   identify image pairs and spatial grids; they do not implement another sampler.
 - Native `Bagel.forward(**packed_data)` adds noised semantic tokens, generation
   expert routing, semantic velocity loss and stopped target capture. For the
-  mixed encoder call, only paired generation features are detached; VQA keeps
-  its encoder gradient. The existing full/noise mask modes implement the required
+  mixed encoder call, only paired generation SigLIP features are detached and
+  corrupted before projection. The single mixed connector call can stop its
+  parameter gradients for U2G rows while preserving VQA gradients and gradients
+  to unfrozen SigLIP inputs. `freeze_generation_encoder` and
+  `freeze_generation_connector` independently control the two U2G components.
+  The semantic velocity head and sampler use SigLIP width; G2U targets remain
+  selected backbone states. The existing full/noise mask modes implement the required
   block-causal direction without replacing native main-forward masking.
 - Native Qwen2 captures selected VAE-token layer states. Only the G2U masked
   understanding forward runs separately. Zero-weight dummy G2U input on ranks
@@ -28,7 +33,8 @@ CE reweighting option, AdamW/schedulers, EMA update, logging and data-status log
   Module initialization is synchronized so newly initialized heads agree across
   HYBRID_SHARD replica groups even with native rank-dependent random seeds.
 - `reciprocal_config.json` supplements native checkpoint files. Inference reads
-  raw/EMA safetensors; old experimental DCP inference remains read-only compatible.
+  raw/EMA safetensors. The semantic space is recorded explicitly; old connector-space
+  reciprocal checkpoints are incompatible with the changed objective and rejected.
 
 ## Small correctness fixes
 

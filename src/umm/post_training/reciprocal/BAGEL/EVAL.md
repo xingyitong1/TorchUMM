@@ -14,6 +14,11 @@ semantic and VAE tokens from independent noise. For VQA, set request task to
 `understanding`, supply `images` and `prompt`, and use
 `params.max_think_token_n` to control output length.
 
+The semantic sampling state and predicted velocity use SigLIP width; each solver
+evaluation projects the noisy state through the connector before the backbone.
+Checkpoints must record `method.semantic_space: siglip`. Earlier reciprocal
+checkpoints denoising post-connector features are incompatible with this sampler.
+
 In TorchUMM, use backbone `bagel_reciprocal` and the provided configs:
 
 - `configs/inference/bagel_reciprocal_generation.yaml`
