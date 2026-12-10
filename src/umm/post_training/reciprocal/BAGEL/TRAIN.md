@@ -9,10 +9,15 @@ keys match native `ModelArguments`, `DataArguments` and `TrainingArguments`.
 Grouped datasets are configured by `args.dataset_config_file`; sample weights,
 mandatory groups, token budgets and image transforms retain native semantics.
 
-Native image-caption parquet and VQA JSONL are read directly. Use
-`BAGEL_EXAMPLE_DATA` for the provided examples, or edit `data/dataset_info.py`
-for production datasets. In reciprocal T2I, add `vit_image_transform_args`
-alongside the original `image_transform_args`; both views use the same image.
+Native image-caption parquet and VQA JSONL are read directly. The production
+recipe uses `BAGEL_DATA_ROOT/unassigned/{t2i,vlm.jsonl}` from the full reuse
+conversion. Set the model/data/run path variables and verify the two integer
+`num_used_data` counts against `bagel_dataset_info.json` on H100. The checked-in
+704-file/2.5M-row counts are estimates, not a measurement of that server's data.
+The 60K-step budget targets at least one equivalent understanding epoch under
+the documented exposure assumptions; native weighted streaming has no exact
+unique-row epoch boundary. Both SigLIP views use the VQA 980/378 resolution.
+`BAGEL_EXAMPLE_DATA` remains available for the separate diagnostic configurations.
 
 Read [../README.md](../README.md) for launch, standalone migration and checkpoint
 commands. Shared method code contains no alternative training framework.

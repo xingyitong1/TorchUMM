@@ -51,6 +51,9 @@ independent Gaussian noise.
 From the TorchUMM root, in the BAGEL environment:
 
 ```bash
+export BAGEL_MODEL_PATH=/path/to/BAGEL-7B-MoT
+export BAGEL_DATA_ROOT=/path/to/converted/bagel/full_reuse
+export BAGEL_RUN_DIR=/path/to/runs/reciprocal_full_8h100
 PYTHONPATH=src python -m umm.cli.main train --config configs/posttrain/bagel_reciprocal.yaml
 ```
 
@@ -60,12 +63,21 @@ rejected. Use `train.args.total_steps`, `train.args.lr`, `train.args.num_workers
 `train.args.checkpoint_dir`, etc. Data-group weights, mandatory groups and image
 transforms belong in the YAML selected by `args.dataset_config_file`.
 
-Official BAGEL example parquet and VQA data are consumed directly; no conversion
-into a second generation JSONL format is needed. The example recipe sets
-`BAGEL_EXAMPLE_DATA=output/reciprocal/bagel_example`. Register production data in
-`BAGEL/data/dataset_info.py`, as in native BAGEL. Each group's shard/row count
-must support its ranks and workers. Keep the native mandatory generation/VQA
-configuration when both native losses are enabled.
+The default is a fixed full-reuse recipe for 8 H100 80GB GPUs: 60,000 updates,
+LR 1e-5, constant schedule, 2,000 warmup updates, EMA 0.9999, 40K/45K packed
+tokens, and eight workers per rank. Both SigLIP views use 980/378; VAE stays
+1024/512. VQA/T2I group weights are 3:1 with both groups mandatory.
+There is no startup profiling, automatic step calculation or replacement loader.
+
+Native registrations point to `$BAGEL_DATA_ROOT/unassigned/t2i` and
+`$BAGEL_DATA_ROOT/unassigned/vlm.jsonl`, matching the full reuse converter.
+The data YAML has planning counts of **704 parquet files and 2,500,000 VQA rows**.
+Replace these two integers with counts from the actual H100-side conversion;
+round the T2I path count up to a multiple of 64 if necessary, using native path
+repetition so floor sharding does not drop whole files. VQA floor sharding may
+drop at most 63 tail rows. Native counts, not collected image-group quotas,
+determine the training dataset. Absolute VQA image paths must still be reachable.
+Example registrations remain available via `BAGEL_EXAMPLE_DATA` for diagnostics.
 
 ## Standalone migration
 
@@ -74,13 +86,15 @@ and supply model weights/data. Edit paths in `BAGEL/configs/reciprocal.yaml`.
 From the directory containing the copied `reciprocal/`:
 
 ```bash
-export BAGEL_EXAMPLE_DATA=/data/bagel_example
+export BAGEL_MODEL_PATH=/path/to/BAGEL-7B-MoT
+export BAGEL_DATA_ROOT=/path/to/converted/bagel/full_reuse
+export BAGEL_RUN_DIR=/path/to/runs/reciprocal_full_8h100
 torchrun --standalone --nproc_per_node=8 \
   reciprocal/BAGEL/train/pretrain_unified_navit.py \
   --config reciprocal/BAGEL/configs/reciprocal.yaml
 ```
 
-Set the standalone recipe's `args.dataset_config_file` to
+The standalone recipe's `args.dataset_config_file` is
 `reciprocal/BAGEL/data/configs/reciprocal.yaml`. Relative paths resolve from the
 working directory. Native HfArgumentParser flags also work without `--config`;
 `--reciprocal_config PATH` optionally loads method-only settings.

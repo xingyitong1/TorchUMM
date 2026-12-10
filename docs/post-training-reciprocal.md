@@ -141,9 +141,9 @@ train:
   torchrun:
     nproc_per_node: 8
   env:
-    BAGEL_EXAMPLE_DATA: output/reciprocal/bagel_example
+    BAGEL_DATA_ROOT: ${BAGEL_DATA_ROOT}
   args:
-    model_path: pretrained_models/BAGEL-7B-MoT
+    model_path: ${BAGEL_MODEL_PATH}
     dataset_config_file: src/umm/post_training/reciprocal/BAGEL/data/configs/reciprocal.yaml
     # ...native ModelArguments/DataArguments/TrainingArguments...
   method:
@@ -152,6 +152,9 @@ train:
 ```
 
 ```bash
+export BAGEL_MODEL_PATH=/path/to/BAGEL-7B-MoT
+export BAGEL_DATA_ROOT=/path/to/converted/bagel/full_reuse
+export BAGEL_RUN_DIR=/path/to/runs/reciprocal_full_8h100
 PYTHONPATH=src python -m umm.cli.main train \
   --config configs/posttrain/bagel_reciprocal.yaml
 ```
@@ -164,21 +167,104 @@ YAML named by `args.dataset_config_file`. There are no independent fixed
 per update depend on the native token budget; adding semantic tokens can change
 how many samples fit without changing the sampling rule.
 
-The example reads original T2I parquet and VQA JSONL directly. No generation
-JSONL conversion is needed. Register other datasets through native
-`BAGEL/data/dataset_info.py`. Keep enough shards/rows for the rank/worker layout.
+The production recipe reads the full reuse export's `unassigned/t2i` parquet
+and `unassigned/vlm.jsonl` directly, via static native dataset registrations.
+It does not use the build-v14.2 quotas or mix in dev. Other layouts can be
+registered through native `BAGEL/data/dataset_info.py`.
+Keep enough shards/rows for the rank/worker layout.
 When both native tasks are enabled, preserve the native mandatory-group convention.
 The recipe excludes editing from this initial T2I/VQA experiment; native editing
 readers and sequence support remain available.
 
-The eight-GPU recipe uses native token-budget defaults (32768 expected, 36864
-maximum, 16384 per sample), FP32 master parameters, BF16 compute/reduction,
-native AdamW epsilon/betas, constant warmup schedule and EMA=0.9999. These
+The eight-H100 recipe uses 40960 expected tokens, 46080 maximum tokens and 16384
+per sample, FP32 master parameters, BF16 compute/reduction, native AdamW
+epsilon/betas, constant schedule with 2000 warmup updates and EMA=0.9999. These
 settings are not reduced to fit the four-A6000 validation server. Set native
 `num_replicate`, `num_shard` and `sharding_strategy` for the target GPU topology.
 GPU sharding is required for the sequential reciprocal backwards; the exposed
 CPU-offload combination is rejected when it would make gradient accumulation
 unsafe. See the standalone instructions in the method's README.
+
+### Fixed 8-H100 full-reuse experiment recipe (2026-12-10)
+
+These are explicit configuration values, with no startup preparation script,
+automatic profiling or automatic rewriting of steps/data counts:
+
+| Setting | Value |
+| --- | --- |
+| GPUs / FSDP mesh | 8 H100 80GB, HYBRID_SHARD 1 replica x 8 shards |
+| LR / schedule / warmup / EMA | 1e-5 / constant / 2000 / 0.9999 |
+| Optimizer updates / accumulation | 60000 / 1 |
+| Expected / maximum / per-sample tokens | 40960 / 46080 / 16384 |
+| Workers / prefetch per worker | 8 per rank / 2 |
+| VAE image long-edge cap / short-edge target | 1024 / 512, stride 16 |
+| Both paired and VQA SigLIP views | 980 / 378, stride 14, max_pixels 2007040 |
+| VQA / T2I group sampling weights | 3 / 1; both mandatory |
+| CE / VAE / semantic / G2U loss weights | 1 / 1 / 1 / 1 |
+| Logging / saving | Every 10 / 5000 update indices, plus final checkpoint |
+
+Data-size basis: the named full-reuse discussion and
+`UMM_data_collection/configs/collect/full.yaml` budget 360K generation image
+groups and 505K understanding image groups. The latter is not a VQA row count.
+A read-only sample of the existing local inventories gives approximately 13.1
+rows/image for GQA, 9.3 for CoSyn charts, 8.5 for documents, 9.1 for tables,
+and one whole conversation/image for OneVision. Applying these rates to their
+source quotas gives about 2.39M VQA rows before the unmeasured diagram/math
+sources and conversion filtering. **2.5M is a planning estimate, not the actual
+H100 export count.** Local measurements are in
+`output/reciprocal/h100-recipe-review/local-expansion-estimate.json`.
+
+The same local sample estimates about 2474 main-forward tokens per VQA row
+after native resizing/tokenization, weighted by those source quotas. With
+roughly 6K-9K tokens per joint-generation example, a 40K pack and mandatory
+groups suggest around 50-75 VQA rows per eight-GPU update. At 60K updates that
+is about 3.0M-4.5M VQA exposures, or roughly 1.2-1.8 equivalent epochs of 2.5M
+rows. This is an engineering estimate with margin, not guaranteed unique-row
+coverage: weighted streaming, skips and buffering remain native. If the actual
+VQA export differs materially, scale `total_steps` from 60K by
+`actual_vqa_rows / 2500000` and check the observed sample/worker-cycle logs.
+
+A square joint T2I sample can contain 4096 VAE tokens plus 4900 SigLIP tokens
+before caption/boundaries, fitting the 16384 sample limit for ordinary captions.
+The larger view consumes packing budget automatically; it does not increase
+the configured pack length. G2U adds up to 1225 visible image tokens per such
+image to its extra backbone forward and reconstructs the full predictor grid.
+40K/45K increases the former pack budget by 25%, while 1x8 sharding and native
+activation checkpointing leave room for the auxiliary branch. The peak memory
+of this full recipe has not yet been measured on H100.
+
+[RecA's BAGEL settings](https://arxiv.org/html/2509.07295v3#A4) use 4e-5 and
+1000 updates while freezing the understanding expert; its
+[published data configuration](https://github.com/HorizonWind2004/reconstruction-alignment/blob/main/BAGEL/data/configs/example.yaml)
+uses a 224-pixel SigLIP view. Those settings do not establish an epoch budget
+for millions of VQA rows with a trainable understanding path and a 980-pixel
+view. The 1e-5 choice is a conservative full-model starting point, below both
+that RecA LR and the 2e-5 example in the
+[BAGEL fine-tuning guide](https://github.com/ByteDance-Seed/Bagel/blob/main/TRAIN.md).
+It is not an experimentally optimized LR. Schedule, optimizer and EMA defaults
+refer to this repository's native training code, not every stage of the BAGEL paper.
+
+H100-side values that cannot be established on this host:
+
+- Set `BAGEL_MODEL_PATH`, `BAGEL_DATA_ROOT` and a new `BAGEL_RUN_DIR`.
+- Read `bagel_dataset_info.json`: set T2I `num_used_data` from its actual
+  `num_files` (704 is only the 360K/512-row-shard estimate), rounded up to a
+  multiple of 64 if needed. Native T2I path repetition fills the small remainder
+  without dropping whole files. Set VQA `num_used_data` to its actual
+  `num_total_samples` (replace the 2500000 estimate). Native VQA floor division
+  may omit at most 63 tail rows with this rank/worker layout.
+- The conversion's absolute VQA image references must exist on that host;
+  changing only `BAGEL_DATA_ROOT` does not relocate a separately mounted media
+  pool. Keep the mount layout or reconvert with the converter's media-root option.
+- Check available 80GB-class GPU memory, sufficient host RAM for native full
+  model/EMA initialization, and output disk space. A full native FP32
+  model+EMA+Adam checkpoint is about 220 GiB; 12 saves need roughly 2.6 TiB,
+  excluding data and base weights. Choose the output mount accordingly.
+
+Wall time is not measured here. For 60K updates, **5 / 10 / 20 seconds per
+update correspond to 83 / 167 / 333 hours** (about 3.5 / 7 / 14 days), plus
+initialization and checkpoint I/O. These are scenarios, not H100 benchmark
+claims; use steady-state native steps/sec after warmup/compilation to refine ETA.
 
 ## Checkpoints and inference
 
@@ -207,7 +293,8 @@ Inference uses the base model config/tokenizer/VAE plus the native checkpoint:
 ```bash
 PYTHONPATH=src python -m umm.cli.main infer \
   --config configs/inference/bagel_reciprocal_generation.yaml \
-  --set inference.backbone_cfg.checkpoint_path=output/reciprocal/bagel/checkpoints/0009999
+  --set inference.backbone_cfg.model_path="$BAGEL_MODEL_PATH" \
+  --set inference.backbone_cfg.checkpoint_path="$BAGEL_RUN_DIR/checkpoints/0059999"
 ```
 
 The default is `ema.safetensors`; `checkpoint_file: model.safetensors` selects

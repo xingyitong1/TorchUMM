@@ -1,4 +1,6 @@
-# Native BAGEL arguments; token budgets use the native defaults.
+# Native BAGEL recipe for 8 x H100 80GB; full reuse, no startup preparation.
+# Set BAGEL_MODEL_PATH, BAGEL_DATA_ROOT and BAGEL_RUN_DIR on the training server.
+# 60000 updates target >= one equivalent VQA epoch at an estimated 2.5M rows.
 train:
   pipeline: reciprocal
   backbone: bagel
@@ -7,13 +9,11 @@ train:
     nproc_per_node: 8
     master_addr: 127.0.0.1
     master_port: 29508
-  env:
-    BAGEL_EXAMPLE_DATA: output/reciprocal/bagel_example
   args:
-    model_path: pretrained_models/BAGEL-7B-MoT
-    dataset_config_file: src/umm/post_training/reciprocal/BAGEL/data/configs/reciprocal.yaml
+    model_path: ${BAGEL_MODEL_PATH}
+    dataset_config_file: reciprocal/BAGEL/data/configs/reciprocal.yaml
     finetune_from_hf: true
-    resume_from: pretrained_models/BAGEL-7B-MoT
+    resume_from: ${BAGEL_MODEL_PATH}
     resume_model_only: true
     finetune_from_ema: true
     auto_resume: true
@@ -23,29 +23,41 @@ train:
     freeze_vae: true
     freeze_vit: false
     freeze_und: false
-    lr: 2.0e-05
+    freeze_llm: false
+    lr: 1.0e-05
     lr_scheduler: constant
-    warmup_steps: 100
-    total_steps: 10000
+    warmup_steps: 2000
+    total_steps: 60000
+    beta1: 0.9
+    beta2: 0.95
+    eps: 1.0e-15
+    max_grad_norm: 1.0
     ema: 0.9999
+    timestep_shift: 1.0
     num_replicate: 1
     num_shard: 8
     sharding_strategy: HYBRID_SHARD
-    expected_num_tokens: 32768
-    max_num_tokens: 36864
+    backward_prefetch: BACKWARD_PRE
+    cpu_offload: false
+    expected_num_tokens: 40960
+    max_num_tokens: 46080
     max_num_tokens_per_sample: 16384
     prefer_buffer_before: 16384
-    num_workers: 1
+    max_buffer_size: 50
+    num_workers: 8
+    prefetch_factor: 2
     gradient_accumulation_steps: 1
+    global_seed: 4396
+    data_seed: 42
     ce_weight: 1.0
     mse_weight: 1.0
     ce_loss_reweighting: false
-    results_dir: output/reciprocal/bagel
-    checkpoint_dir: output/reciprocal/bagel/checkpoints
-    log_every: 1
-    save_every: 1000
+    results_dir: ${BAGEL_RUN_DIR}
+    checkpoint_dir: ${BAGEL_RUN_DIR}/checkpoints
+    log_every: 10
+    save_every: 5000
     wandb_project: bagel-reciprocal
-    wandb_name: native
+    wandb_name: full-reuse-8h100
     wandb_offline: true
   method:
     enabled: true
@@ -65,3 +77,5 @@ train:
     time_distribution: logit_normal
     semantic_loss_weight: 1.0
     g2u_loss_weight: 1.0
+  env:
+    BAGEL_DATA_ROOT: ${BAGEL_DATA_ROOT}
