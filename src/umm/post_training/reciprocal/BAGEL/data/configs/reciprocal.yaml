@@ -2,6 +2,7 @@
 # Planning values: ~360k T2I rows / 512 rows per shard, ~2.5M expanded VQA rows.
 # On H100 use actual VQA rows and ceil(actual T2I shards / 64) * 64 paths.
 # T2I count is parquet FILES; VQA count is JSONL ROWS.
+# VQA:T2I sampling weights are explicitly 1:1; both groups remain mandatory.
 t2i_pretrain:
   dataset_names:
   - reciprocal_full_t2i
@@ -34,4 +35,4 @@ vlm_sft:
   shuffle_seed: 0
   num_used_data:
   - 2500000
-  weight: 3
+  weight: 1

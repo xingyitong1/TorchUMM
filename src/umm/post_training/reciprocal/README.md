@@ -96,10 +96,14 @@ rejected. Use `train.args.total_steps`, `train.args.lr`, `train.args.num_workers
 `train.args.checkpoint_dir`, etc. Data-group weights, mandatory groups and image
 transforms belong in the YAML selected by `args.dataset_config_file`.
 
-The default is a fixed full-reuse recipe for 8 H100 80GB GPUs: 60,000 updates,
+The default is a fixed full-reuse recipe for 8 H100 80GB GPUs: 100,000 updates,
 LR 1e-5, constant schedule, 2,000 warmup updates, EMA 0.9999, 40K/45K packed
 tokens, and eight workers per rank. Both SigLIP views use 980/378; VAE stays
-1024/512. VQA/T2I group weights are 3:1 with both groups mandatory.
+1024/512. VQA/T2I group weights are 1:1 with both groups mandatory; save every
+10,000 update indices plus the final checkpoint. At estimated costs of 2474
+tokens/VQA row and 6K-9K/joint T2I example, this budgets roughly 1.14-1.55
+equivalent VQA epochs for 2.5M rows. These are exposure estimates, not guaranteed
+unique-row coverage or measurements of the H100 dataset.
 There is no startup profiling, automatic step calculation or replacement loader.
 
 Native registrations point to `$BAGEL_DATA_ROOT/unassigned/t2i` and

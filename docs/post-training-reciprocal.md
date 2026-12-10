@@ -208,14 +208,14 @@ automatic profiling or automatic rewriting of steps/data counts:
 | --- | --- |
 | GPUs / FSDP mesh | 8 H100 80GB, HYBRID_SHARD 1 replica x 8 shards |
 | LR / schedule / warmup / EMA | 1e-5 / constant / 2000 / 0.9999 |
-| Optimizer updates / accumulation | 60000 / 1 |
+| Optimizer updates / accumulation | 100000 / 1 |
 | Expected / maximum / per-sample tokens | 40960 / 46080 / 16384 |
 | Workers / prefetch per worker | 8 per rank / 2 |
 | VAE image long-edge cap / short-edge target | 1024 / 512, stride 16 |
 | Both paired and VQA SigLIP views | 980 / 378, stride 14, max_pixels 2007040 |
-| VQA / T2I group sampling weights | 3 / 1; both mandatory |
+| VQA / T2I group sampling weights | 1 / 1; both mandatory |
 | CE / VAE / semantic / G2U loss weights | 1 / 1 / 1 / 1 |
-| Logging / saving | Every 10 / 5000 update indices, plus final checkpoint |
+| Logging / saving | Every 10 / 10000 update indices, plus final checkpoint |
 
 Data-size basis: the named full-reuse discussion and
 `UMM_data_collection/configs/collect/full.yaml` budget 360K generation image
@@ -230,13 +230,27 @@ H100 export count.** Local measurements are in
 
 The same local sample estimates about 2474 main-forward tokens per VQA row
 after native resizing/tokenization, weighted by those source quotas. With
-roughly 6K-9K tokens per joint-generation example, a 40K pack and mandatory
-groups suggest around 50-75 VQA rows per eight-GPU update. At 60K updates that
-is about 3.0M-4.5M VQA exposures, or roughly 1.2-1.8 equivalent epochs of 2.5M
-rows. This is an engineering estimate with margin, not guaranteed unique-row
-coverage: weighted streaming, skips and buffering remain native. If the actual
-VQA export differs materially, scale `total_steps` from 60K by
-`actual_vqa_rows / 2500000` and check the observed sample/worker-cycle logs.
+roughly 6K-9K tokens per joint-generation example and equal group weights,
+each VQA/T2I pair costs about 8474-11474 tokens. The planning approximation is:
+
+```
+VQA rows/update ~= 8 * 40960 / (2474 + T2I_token_cost) = 28.6-38.7
+updates for one 2.5M-row exposure epoch ~= 64652-87540
+100000 updates ~= 2.86M-3.87M VQA exposures ~= 1.14-1.55 equivalent epochs
+```
+
+Thus the fixed budget is 100K updates. It includes margin for one equivalent
+understanding epoch under these assumptions, not a guarantee of unique-row
+coverage: native mandatory groups, overshoot, skipping and buffering affect
+actual exposure. The T2I cost range is a planning assumption, not a measured
+full-export average. If the actual VQA export differs materially, scale
+`total_steps` from 100K by `actual_vqa_rows / 2500000` and check the observed
+sample/worker-cycle logs. Equal sample-group weights do not mean equal token
+or compute shares, since joint T2I samples are larger.
+With 360K generation examples, the same approximately equal sample exposures
+would repeat T2I data about 8-11 times while VQA receives 1.14-1.55 equivalent
+epochs. This is a consequence of the confirmed 1:1 sampling weights and unequal
+dataset sizes; it is not one epoch independently for each dataset.
 
 A square joint T2I sample can contain 4096 VAE tokens plus 4900 SigLIP tokens
 before caption/boundaries, fitting the 16384 sample limit for ordinary captions.
@@ -275,18 +289,63 @@ H100-side values that cannot be established on this host:
 - The conversion's absolute VQA image references must exist on that host;
   changing only `BAGEL_DATA_ROOT` does not relocate a separately mounted media
   pool. Keep the mount layout or reconvert with the converter's media-root option.
-- Confirm the VQA/T2I sampling weights together with `total_steps`. The preceding
-  60K-step exposure estimate assumes weights 3:1; changing to 1:1 allocates fewer
-  VQA exposures for the same step budget and requires a new coverage estimate.
+- The confirmed VQA/T2I sampling ratio is 1:1. Confirm the actual VQA row count
+  against the 2.5M planning assumption before treating 100K steps as an epoch budget.
 - Check available 80GB-class GPU memory, sufficient host RAM for native full
   model/EMA initialization, and output disk space. A full native FP32
-  model+EMA+Adam checkpoint is about 220 GiB; 12 saves need roughly 2.6 TiB,
-  excluding data and base weights. Choose the output mount accordingly.
+  model+EMA+Adam checkpoint is about 218 GiB; retaining all ten configured saves
+  needs roughly 2.13 TiB, excluding data and base weights. This is cumulative
+  retention, not the minimum disk requirement for continuing training.
 
-Wall time is not measured here. For 60K updates, **5 / 10 / 20 seconds per
-update correspond to 83 / 167 / 333 hours** (about 3.5 / 7 / 14 days), plus
+Wall time is not measured here. For 100K updates, **5 / 10 / 20 seconds per
+update correspond to 139 / 278 / 556 hours** (about 5.8 / 11.6 / 23.1 days), plus
 initialization and checkpoint I/O. These are scenarios, not H100 benchmark
 claims; use steady-state native steps/sec after warmup/compilation to refine ETA.
+
+The current architecture was counted without materializing the full model's
+weights: 14,649,801,184 BAGEL+method parameters, of which 14,617,559,520 are
+trainable and 32,241,664 are fixed position parameters. The separate frozen VAE
+has 83,819,683 parameters. The language/MoT module accounts for 14,141,252,608
+parameters; both expert paths must be stored. The 7B-MoT name does not mean that
+the complete two-expert model contains only seven billion stored parameters.
+
+The G2U prediction head has **24,641,408 parameters (0.168% of BAGEL+method)**:
+input projection 3584->384 (1,376,640), ten width-384/head-12 Transformer blocks
+(17,744,640), final LayerNorm (768), and output projection 384->14336 (5,519,360).
+Its parameters alone occupy about 94 MiB in FP32 or 47 MiB in BF16. The wide
+14336-channel output is not the Transformer's internal width. At a 980-square
+SigLIP grid, one FP32 G2U teacher tensor is about 268 MiB per image; activation
+memory can therefore matter even though the head's parameters are small.
+
+Resource accounting for the native FP32 master weights/Adam/EMA configuration:
+
+| Component | Aggregate size |
+| --- | ---: |
+| FP32 model weights | 54.57 GiB |
+| FP32 trainable gradients | 54.45 GiB |
+| Two FP32 Adam moments | 108.91 GiB |
+| FP32 EMA weights | 54.57 GiB |
+| Static training tensors above | 272.51 GiB, about 34.06 GiB/GPU over eight shards |
+| One full resume checkpoint (no gradients) | 218.06 GiB |
+| One BF16 model-only export | 27.29 GiB |
+
+GPU figures exclude activations, mixed-precision copies, all-gather workspaces,
+CUDA/allocator overhead and the separate VAE. These are tensor-size calculations,
+not measured peak VRAM. Before FSDP wrapping, the current native entrypoint creates
+a full FP32 model plus `deepcopy(model)` for EMA **on every rank**. The two copies
+are about 109.15 GiB/rank, or 873.20 GiB for eight ranks on one host, before
+loading/runtime overhead. This is an initialization implementation cost, not a
+requirement for continuous 0.9-TiB CPU residency throughout training. Rank-zero
+materialization/meta initialization could reduce it without shrinking the model;
+this parameter-only change does not replace native initialization.
+
+Each checkpoint stores raw weights, EMA, and Adam moments, so it is much larger
+than inference weights. FSDP writes optimizer *shards*: the 108.91-GiB moment total
+is not duplicated eight times. Keeping one or two complete checkpoints requires
+about 218 or 436 GiB for those snapshots; retaining ten is what reaches 2.13 TiB.
+The native code does not automatically prune old checkpoints, and this change
+does not delete existing files or add retention scripts. Parameter accounting is
+recorded locally in `output/reciprocal/h100-recipe-review/model-size-accounting.json`.
 
 ## Checkpoints and inference
 
@@ -316,7 +375,7 @@ Inference uses the base model config/tokenizer/VAE plus the native checkpoint:
 PYTHONPATH=src python -m umm.cli.main infer \
   --config configs/inference/bagel_reciprocal_generation.yaml \
   --set inference.backbone_cfg.model_path="$BAGEL_MODEL_PATH" \
-  --set inference.backbone_cfg.checkpoint_path="$BAGEL_RUN_DIR/checkpoints/0059999"
+  --set inference.backbone_cfg.checkpoint_path="$BAGEL_RUN_DIR/checkpoints/0099999"
 ```
 
 The default is `ema.safetensors`; `checkpoint_file: model.safetensors` selects
