@@ -3,6 +3,11 @@
 Use the native `train/pretrain_unified_navit.py` entry point. Data sampling,
 packing, mixed CE/MSE forward, optimizer/scheduler, EMA, logging and checkpoints
 follow BAGEL. Reciprocal adds paired semantic tokens and one extra G2U forward.
+Pretrained weights are now initialized through meta construction and rank-zero
+streaming into the native FSDP wrapper. EMA starts from local model shards when
+the source weights match, or restores its own checkpoint when resuming.
+Only the newest complete checkpoint is kept; new snapshots are published before
+old ones are removed. Save-time disk space must hold the old and new snapshots.
 
 The TorchUMM recipe is `configs/posttrain/bagel_reciprocal.yaml`. Its `train.args`
 keys match native `ModelArguments`, `DataArguments` and `TrainingArguments`.

@@ -51,7 +51,7 @@ class PredictorBlock(nn.Module):
 
 
 class MaskedPredictor(nn.Module):
-    def __init__(self, input_dim, target_dim, *, width=384, depth=10, heads=12):
+    def __init__(self, input_dim, target_dim, *, width=1024, depth=10, heads=16):
         super().__init__()
         if width % heads or width % 4 or depth < 1:
             raise ValueError("Predictor width must divide heads and four, and depth must be positive")

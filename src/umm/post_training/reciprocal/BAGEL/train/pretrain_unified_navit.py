@@ -10,6 +10,7 @@ import os
 import wandb
 import yaml
 from copy import deepcopy
+from contextlib import nullcontext
 from dataclasses import dataclass, field, asdict
 from time import time
 
@@ -22,6 +23,7 @@ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
 )
 from torch.utils.data import DataLoader
 from transformers import HfArgumentParser, set_seed
+from accelerate import init_empty_weights
 from transformers.optimization import (
     get_constant_schedule_with_warmup,
     get_cosine_with_min_lr_schedule_with_warmup,
@@ -41,6 +43,7 @@ from ..modeling.bagel import (
 )
 from ..modeling.qwen2 import Qwen2Tokenizer
 from ..train.train_utils import create_logger, get_latest_ckpt
+from ..train.initialization import initialize_fsdp_models
 from ..train.fsdp_utils import (
     FSDPCheckpoint, FSDPConfig, grad_checkpoint_check_fn, fsdp_wrapper,
     fsdp_ema_setup, fsdp_ema_update,
@@ -503,6 +506,13 @@ def main():
     set_seed(seed)
 
     # Setup model:
+    # Pretrained BAGEL is constructed as metadata on every rank. Rank zero
+    # streams tensors into each FSDP unit; no rank allocates a full CPU model.
+    # Keep the native component/from-scratch path for those separate workflows.
+    streaming_init = bool(training_args.finetune_from_hf and resume_from is not None
+                          and training_args.visual_gen and training_args.visual_und
+                          and not model_args.tie_word_embeddings)
+    model_init_context = functools.partial(init_empty_weights, include_buffers=False) if streaming_init else nullcontext
     if training_args.finetune_from_hf:
         llm_config = Qwen2Config.from_json_file(os.path.join(model_args.model_path, "llm_config.json"))
     else:
@@ -511,12 +521,13 @@ def main():
     llm_config.qk_norm = model_args.llm_qk_norm
     llm_config.tie_word_embeddings = model_args.tie_word_embeddings
     llm_config.freeze_und = training_args.freeze_und
-    if training_args.finetune_from_hf:
-        language_model = Qwen2ForCausalLM(llm_config)
-    else:
-        language_model = Qwen2ForCausalLM.from_pretrained(model_args.llm_path, config=llm_config)
-    if training_args.copy_init_moe:
-        language_model.init_moe()
+    with model_init_context():
+        if training_args.finetune_from_hf:
+            language_model = Qwen2ForCausalLM(llm_config)
+        else:
+            language_model = Qwen2ForCausalLM.from_pretrained(model_args.llm_path, config=llm_config)
+        if training_args.copy_init_moe:
+            language_model.init_moe()
 
     if training_args.visual_und:
         if training_args.finetune_from_hf:
@@ -525,10 +536,11 @@ def main():
             vit_config = SiglipVisionConfig.from_pretrained(model_args.vit_path)
         vit_config.num_hidden_layers = vit_config.num_hidden_layers + 1 + model_args.vit_select_layer
         vit_config.rope = model_args.vit_rope
-        if training_args.finetune_from_hf:
-            vit_model = SiglipVisionModel(vit_config)
-        else:
-            vit_model = SiglipVisionModel.from_pretrained(model_args.vit_path, config=vit_config)
+        with model_init_context():
+            if training_args.finetune_from_hf:
+                vit_model = SiglipVisionModel(vit_config)
+            else:
+                vit_model = SiglipVisionModel.from_pretrained(model_args.vit_path, config=vit_config)
 
     if training_args.visual_gen:
         vae_model, vae_config = load_ae(
@@ -549,14 +561,14 @@ def main():
         interpolate_pos=model_args.interpolate_pos,
         timestep_shift=training_args.timestep_shift,
     )
-    model = Bagel(
-        language_model,
-        vit_model if training_args.visual_und else None,
-        config, method=method
-    )
-
-    if training_args.visual_und:
-        model.vit_model.vision_model.embeddings.convert_conv2d_to_linear(vit_config)
+    with model_init_context():
+        model = Bagel(
+            language_model,
+            vit_model if training_args.visual_und else None,
+            config, method=method
+        )
+        if training_args.visual_und:
+            model.vit_model.vision_model.embeddings.convert_conv2d_to_linear(vit_config)
 
     total_param_count = count_parameters(model)
     lm_param_count = count_parameters(model.language_model)
@@ -567,7 +579,9 @@ def main():
     tokenizer, new_token_ids, num_new_tokens = add_special_tokens(tokenizer)
     model.special_tokens = new_token_ids
     if num_new_tokens > 0:
-        model.language_model.resize_token_embeddings(len(tokenizer))
+        with model_init_context():
+            model.language_model.resize_token_embeddings(
+                len(tokenizer), **({'mean_resizing': False} if streaming_init else {}))
         model.config.llm_config.vocab_size = len(tokenizer)
         model.language_model.config.vocab_size = len(tokenizer)
 
@@ -593,11 +607,15 @@ def main():
         num_shard=training_args.num_shard,
     )
     ema_model = deepcopy(model)
-    model, ema_model = FSDPCheckpoint.try_load_ckpt(
-        resume_from, logger, model, ema_model, resume_from_ema=finetune_from_ema
-    )
-    ema_model = fsdp_ema_setup(ema_model, fsdp_config)
-    fsdp_model = fsdp_wrapper(model, fsdp_config)
+    if streaming_init:
+        fsdp_model, ema_model = initialize_fsdp_models(
+            model, ema_model, resume_from, fsdp_config, logger, from_ema=finetune_from_ema)
+    else:
+        model, ema_model = FSDPCheckpoint.try_load_ckpt(
+            resume_from, logger, model, ema_model, resume_from_ema=finetune_from_ema
+        )
+        ema_model = fsdp_ema_setup(ema_model, fsdp_config)
+        fsdp_model = fsdp_wrapper(model, fsdp_config)
     apply_activation_checkpointing(
         fsdp_model,
         checkpoint_wrapper_fn=functools.partial(
@@ -906,7 +924,7 @@ def main():
 
     # Save final checkpoint if not already saved
     curr_step = last_completed_step
-    if curr_step >= 0 and curr_step != last_saved_step:
+    if curr_step >= train_step and curr_step != last_saved_step:
         logger.info(f"Saving final checkpoint at step {curr_step}...")
         # Clear caches and ensure all CUDA operations complete before final checkpoint
         torch.cuda.empty_cache()

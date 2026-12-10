@@ -148,6 +148,8 @@ class PositionEmbedding(nn.Module):
 
     def _init_weights(self):
         # Initialize (and freeze) pos_embed by sin-cos embedding:
+        if self.pos_embed.is_meta:
+            return  # Materialize the deterministic table when FSDP owns this unit.
         pos_embed = get_2d_sincos_pos_embed(self.hidden_size, self.max_num_patch_per_side)
         self.pos_embed.data.copy_(torch.from_numpy(pos_embed).float())
 

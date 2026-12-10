@@ -9,6 +9,9 @@ transforms and model/data/training argument dataclasses are preserved.
 `train/pretrain_unified_navit.py` retains the original packed CE/MSE loop,
 CE reweighting option, AdamW/schedulers, EMA update, logging and data-status logic.
 `train/fsdp_utils.py` retains native FSDP precision settings and checkpoint format.
+At the user's request, pretrained initialization now streams from rank zero into
+meta-constructed FSDP units, and checkpoint publication is atomic with latest-only
+retention. These replace startup/retention behavior, not data sampling or objectives.
 
 ## Necessary method extensions
 
@@ -32,9 +35,20 @@ CE reweighting option, AdamW/schedulers, EMA update, logging and data-status log
   the new parameters and is used for inference; it is not a second G2U teacher.
   Module initialization is synchronized so newly initialized heads agree across
   HYBRID_SHARD replica groups even with native rank-dependent random seeds.
+- The predictor is 1024-wide with 16 heads and 10 blocks. Its output still
+  concatenates four 3584-wide VAE-token backbone layers.
+- Pretrained modules materialize on GPU per FSDP unit; only rank zero maps the
+  checkpoint. Missing reciprocal heads use deterministic name/seed initialization.
+  Nonpersistent buffers are preserved, persistent buffers are restored, and both
+  HYBRID_SHARD dimensions receive consistent states. EMA copies local shards when
+  it shares the model source; independent EMA weights are restored on resume.
 - `reciprocal_config.json` supplements native checkpoint files. Inference reads
   raw/EMA safetensors. The semantic space is recorded explicitly; old connector-space
   reciprocal checkpoints are incompatible with the changed objective and rejected.
+- Checkpoints are written to hidden staging directories, fsynced, marked complete
+  and atomically published before older recognized snapshots are pruned. Resume
+  skips incomplete snapshots; legacy native snapshots are checked by file headers.
+  Save failures are propagated across ranks before further checkpoint collectives.
 
 ## Small correctness fixes
 

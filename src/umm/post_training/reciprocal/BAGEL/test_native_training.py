@@ -41,10 +41,11 @@ def test_native_training_arguments_and_defaults_are_preserved(name):
 
 
 def test_auto_resume_returns_existing_path_once(tmp_path, monkeypatch):
+    from .test_checkpoint import native_snapshot
     monkeypatch.chdir(tmp_path)
     assert get_latest_ckpt('checkpoints') is None
-    Path('checkpoints/0000001').mkdir(parents=True)
-    Path('checkpoints/0000009').mkdir()
+    native_snapshot('checkpoints/0000001')
+    native_snapshot('checkpoints/0000009')
     Path('checkpoints/logs').mkdir()
     assert Path(get_latest_ckpt('checkpoints')) == Path('checkpoints/0000009')
     assert Path(get_latest_ckpt('checkpoints')).is_dir()

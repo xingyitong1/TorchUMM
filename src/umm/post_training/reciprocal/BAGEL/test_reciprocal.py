@@ -338,3 +338,18 @@ def test_full_width_flex_forward_backward_matches_dense_attention():
     for actual, reference in zip(gradients, reference_gradients):
         assert torch.isfinite(actual).all()
         torch.testing.assert_close(actual.float(), reference, rtol=0.03, atol=0.025)
+
+
+def test_production_1024_predictor_at_full_siglip_grid():
+    from ..predictor import MaskedPredictor
+    head = MaskedPredictor(3584, 4 * 3584).cuda()
+    assert head.width == 1024 and len(head.blocks) == 10 and head.blocks[0].heads == 16
+    indexes = torch.arange(1225, device='cuda')
+    visible = torch.randn(1225, 3584, device='cuda', requires_grad=True)
+    with torch.autocast('cuda', dtype=torch.bfloat16):
+        predictions, masked = head([visible], [indexes], [(70, 70)], torch.tensor([0.4], device='cuda'))
+        loss = torch.nn.functional.smooth_l1_loss(predictions.float(), torch.zeros_like(predictions, dtype=torch.float32))
+    assert predictions.shape == (3675, 14336) and len(masked) == 3675
+    loss.backward()
+    assert torch.isfinite(loss) and visible.grad.abs().sum() > 0
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in head.parameters())

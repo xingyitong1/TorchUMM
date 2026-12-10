@@ -4,6 +4,9 @@
 import functools
 import os
 import json
+from pathlib import Path
+import shutil
+import tempfile
 
 import torch
 import torch.distributed as dist
@@ -31,6 +34,24 @@ from ..modeling.bagel.qwen2_navit import (
     Qwen2MoTDecoderLayer,
 )
 from ..modeling.bagel.siglip_navit import SiglipEncoderLayer, SiglipVisionTransformer
+from .checkpoint_utils import complete_checkpoints, publish_checkpoint, prune_older_checkpoints, sync_file
+
+
+class CheckpointIOError(RuntimeError):
+    pass
+
+
+def coordinated_checkpoint_io(stage, action):
+    """Propagate local filesystem errors before another rank enters a collective."""
+    error = None
+    try:
+        action()
+    except Exception as exc:
+        error = f'{type(exc).__name__}: {exc}'
+    errors = [None] * dist.get_world_size()
+    dist.all_gather_object(errors, error)
+    if any(errors):
+        raise CheckpointIOError(f'Checkpoint {stage} failed: {errors}')
 
 
 class FSDPConfig:
@@ -49,7 +70,7 @@ class FSDPConfig:
         self.num_shard = num_shard
 
 
-def fsdp_wrapper(original_model, fsdp_config, ignored_modules=[]):
+def fsdp_wrapper(original_model, fsdp_config, ignored_modules=[], *, param_init_fn=None, sync_module_states=True):
     if fsdp_config.sharding_strategy == 'HYBRID_SHARD':
         device_mesh = init_device_mesh(
             "cuda",
@@ -77,7 +98,8 @@ def fsdp_wrapper(original_model, fsdp_config, ignored_modules=[]):
         ignored_modules=ignored_modules,
         # New reciprocal heads are absent from the base checkpoint. Broadcast
         # their initialization so HYBRID_SHARD replicas start identically.
-        sync_module_states=True,
+        sync_module_states=sync_module_states,
+        param_init_fn=param_init_fn,
         mixed_precision=MixedPrecision(
             param_dtype=torch.bfloat16,
             reduce_dtype=torch.bfloat16,
@@ -105,61 +127,74 @@ class FSDPCheckpoint:
         fsdp_config,
         metadata=None,
     ):
-        save_path = os.path.join(ckpt_dir, f"{train_steps:07d}")
-        os.makedirs(save_path, exist_ok=True)
-        logger.info(f"Saving checkpoint to {save_path}.")
+        rank = dist.get_rank()
+        destination = Path(ckpt_dir) / f'{train_steps:07d}'
+        staging = [None]
+        def create_staging():
+            if rank != 0:
+                return
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            previous = complete_checkpoints(destination.parent)
+            if destination.exists() or destination.is_symlink() or (previous and int(previous[-1].name) >= train_steps):
+                raise FileExistsError(f'Use a new checkpoint directory for a restarted run: {destination}')
+            staging[0] = tempfile.mkdtemp(prefix=f'.{train_steps:07d}.incomplete-', dir=destination.parent)
+        coordinated_checkpoint_io('staging setup', create_staging)
+        dist.broadcast_object_list(staging, src=0)
+        save_path = Path(staging[0])
+        logger.info(f'Saving checkpoint to {destination} through {save_path.name}.')
+        try:
+            if ema_model is not None:
+                with FSDP.state_dict_type(ema_model, StateDictType.FULL_STATE_DICT,
+                                         FullStateDictConfig(rank0_only=True, offload_to_cpu=True)):
+                    state = ema_model.state_dict()
+                coordinated_checkpoint_io('EMA write', lambda: save_file(state, str(save_path / 'ema.safetensors')) if rank == 0 else None)
+                del state  # Do not retain an entire CPU EMA while gathering model weights.
+            with FSDP.state_dict_type(model, StateDictType.FULL_STATE_DICT,
+                                     FullStateDictConfig(rank0_only=True, offload_to_cpu=True)):
+                state = model.state_dict()
+            coordinated_checkpoint_io('model write', lambda: save_file(state, str(save_path / 'model.safetensors')) if rank == 0 else None)
+            del state
 
-        if ema_model is not None:
-            with FSDP.state_dict_type(
-                ema_model,
-                StateDictType.FULL_STATE_DICT,
-                FullStateDictConfig(rank0_only=True, offload_to_cpu=True),
-            ):
-                ema_state_dict = ema_model.state_dict()
-                if dist.get_rank() == 0:
-                    save_file(ema_state_dict, os.path.join(save_path, "ema.safetensors"))
+            def save_optimizer():
+                with FSDP.state_dict_type(model, StateDictType.LOCAL_STATE_DICT):
+                    if fsdp_config.sharding_strategy == 'FULL_SHARD':
+                        shard, total = rank, dist.get_world_size()
+                    elif fsdp_config.sharding_strategy == 'HYBRID_SHARD':
+                        shard, total = rank % fsdp_config.num_shard, fsdp_config.num_shard
+                        if rank >= total:
+                            return
+                    else:
+                        raise NotImplementedError(fsdp_config.sharding_strategy)
+                    path = save_path / f'optimizer.{shard:05d}-of-{total:05d}.pt'
+                    torch.save(optimizer.state_dict(), path)
+                    sync_file(path)
+            coordinated_checkpoint_io('optimizer write', save_optimizer)
 
-        with FSDP.state_dict_type(
-            model,
-            StateDictType.FULL_STATE_DICT,
-            FullStateDictConfig(rank0_only=True, offload_to_cpu=True),
-        ):
-            model_state_dict = model.state_dict()
-            if dist.get_rank() == 0:
-                save_file(model_state_dict, os.path.join(save_path, "model.safetensors"))
-
-        with FSDP.state_dict_type(model, StateDictType.LOCAL_STATE_DICT):
-            if fsdp_config.sharding_strategy == "FULL_SHARD":
-                shard_index = dist.get_rank()
-                total_shards = dist.get_world_size()
-            elif fsdp_config.sharding_strategy == "HYBRID_SHARD":
-                shard_index = dist.get_rank() % fsdp_config.num_shard
-                total_shards = fsdp_config.num_shard
-            else:
-                raise NotImplementedError
-
-            optimizer_save_path = os.path.join(
-                save_path, f"optimizer.{shard_index:05d}-of-{total_shards:05d}.pt"
-            )
-            if fsdp_config.sharding_strategy == "FULL_SHARD":
-                torch.save(optimizer.state_dict(), optimizer_save_path)
-            elif fsdp_config.sharding_strategy == "HYBRID_SHARD":
-                if dist.get_rank() < fsdp_config.num_shard:
-                    torch.save(optimizer.state_dict(), optimizer_save_path)
-            else:
-                raise NotImplementedError
-
-        if dist.get_rank() == 0 and scheduler is not None:
-            torch.save(scheduler.state_dict(), os.path.join(save_path, "scheduler.pt"))
-
-        if dist.get_rank() == 0 and data_status is not None:
-            torch.save(data_status, os.path.join(save_path, "data_status.pt"))
-
-        if dist.get_rank() == 0 and metadata is not None:
-            with open(os.path.join(save_path, "reciprocal_config.json"), "w") as stream:
-                json.dump(metadata, stream, indent=2)
+            def publish():
+                if rank != 0:
+                    return
+                if scheduler is not None:
+                    torch.save(scheduler.state_dict(), save_path / 'scheduler.pt')
+                if data_status is not None:
+                    torch.save(data_status, save_path / 'data_status.pt')
+                if metadata is not None:
+                    (save_path / 'reciprocal_config.json').write_text(json.dumps(metadata, indent=2))
+                publish_checkpoint(save_path, destination)
+            coordinated_checkpoint_io('publication', publish)
+            def prune():
+                if rank == 0:
+                    for old in prune_older_checkpoints(destination.parent, destination):
+                        logger.info(f'Removed older complete checkpoint: {old}')
+            coordinated_checkpoint_io('retention cleanup', prune)
+        except CheckpointIOError:
+            if rank == 0 and save_path.exists():
+                try:
+                    shutil.rmtree(save_path)
+                except OSError as exc:
+                    logger.warning(f'Incomplete checkpoint remains at {save_path}: {exc}')
+            dist.barrier()
+            raise
         dist.barrier()
-        return
 
     @staticmethod
     def try_load_ckpt(resume_from, logger, model, ema_model=None, resume_from_ema=False):
@@ -265,11 +300,12 @@ def grad_checkpoint_check_fn(module):
     return isinstance(module, module_options)
 
 
-def fsdp_ema_setup(ema_model, fsdp_config, ignored_modules=[]):
+def fsdp_ema_setup(ema_model, fsdp_config, ignored_modules=[], *, param_init_fn=None, sync_module_states=True):
     for param in ema_model.parameters():
         param.requires_grad = False
 
-    ema_model = fsdp_wrapper(ema_model, fsdp_config, ignored_modules=ignored_modules)
+    ema_model = fsdp_wrapper(ema_model, fsdp_config, ignored_modules=ignored_modules,
+                             param_init_fn=param_init_fn, sync_module_states=sync_module_states)
     return ema_model
 
 

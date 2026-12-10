@@ -100,10 +100,13 @@ the G2U teacher source.
 
 ### Predictor and noise schedule
 
-The default predictor follows [RepFlow, Appendix C.2](https://arxiv.org/html/2609.33217v1#A3.SS2):
-75% patch masking, width 384, 10 Transformer blocks, 12 heads, sinusoidal spatial
-and timestep embeddings, and masked-position Smooth L1 (`beta=1`). These are
-configurable starting values, not validated optimal BAGEL hyperparameters.
+The predictor uses the masked, time-conditioned design inspired by
+[RepFlow, Appendix C.2](https://arxiv.org/html/2609.33217v1#A3.SS2), with 75% patch
+masking, sinusoidal spatial/time embeddings and masked-position Smooth L1 (`beta=1`).
+The current BAGEL configuration is **width 1024, 10 Transformer blocks, 16 heads**,
+as requested for this experiment; width/head count differ from the earlier
+384/12 preset. These are configurable starting values, not validated optimal
+BAGEL hyperparameters.
 
 Default training reuses BAGEL's actual worker-sampled Gaussian logit for each
 generated image/block: `a ~ N(0, 1)`, `u = sigmoid(a)`. It then applies the native
@@ -216,6 +219,8 @@ automatic profiling or automatic rewriting of steps/data counts:
 | VQA / T2I group sampling weights | 1 / 1; both mandatory |
 | CE / VAE / semantic / G2U loss weights | 1 / 1 / 1 / 1 |
 | Logging / saving | Every 10 / 10000 update indices, plus final checkpoint |
+| Predictor width / blocks / heads | 1024 / 10 / 16 |
+| Checkpoint retention | Latest complete snapshot only; publish before pruning |
 
 Data-size basis: the named full-reuse discussion and
 `UMM_data_collection/configs/collect/full.yaml` budget 360K generation image
@@ -291,11 +296,11 @@ H100-side values that cannot be established on this host:
   pool. Keep the mount layout or reconvert with the converter's media-root option.
 - The confirmed VQA/T2I sampling ratio is 1:1. Confirm the actual VQA row count
   against the 2.5M planning assumption before treating 100K steps as an epoch budget.
-- Check available 80GB-class GPU memory, sufficient host RAM for native full
-  model/EMA initialization, and output disk space. A full native FP32
-  model+EMA+Adam checkpoint is about 218 GiB; retaining all ten configured saves
-  needs roughly 2.13 TiB, excluding data and base weights. This is cumulative
-  retention, not the minimum disk requirement for continuing training.
+- Check available 80GB-class GPU memory, host RAM for data and full-state saving,
+  and output disk space. The new initialization avoids full CPU model/EMA replicas
+  on each rank. One native model+EMA+Adam checkpoint is about 220 GiB; only the
+  latest complete one is retained. Allow about 440 GiB during replacement, plus
+  room for data/base weights and filesystem overhead.
 
 Wall time is not measured here. For 100K updates, **5 / 10 / 20 seconds per
 update correspond to 139 / 278 / 556 hours** (about 5.8 / 11.6 / 23.1 days), plus
@@ -303,16 +308,16 @@ initialization and checkpoint I/O. These are scenarios, not H100 benchmark
 claims; use steady-state native steps/sec after warmup/compilation to refine ETA.
 
 The current architecture was counted without materializing the full model's
-weights: 14,649,801,184 BAGEL+method parameters, of which 14,617,559,520 are
+weights: 14,769,489,504 BAGEL+method parameters, of which 14,737,247,840 are
 trainable and 32,241,664 are fixed position parameters. The separate frozen VAE
 has 83,819,683 parameters. The language/MoT module accounts for 14,141,252,608
 parameters; both expert paths must be stored. The 7B-MoT name does not mean that
 the complete two-expert model contains only seven billion stored parameters.
 
-The G2U prediction head has **24,641,408 parameters (0.168% of BAGEL+method)**:
-input projection 3584->384 (1,376,640), ten width-384/head-12 Transformer blocks
-(17,744,640), final LayerNorm (768), and output projection 384->14336 (5,519,360).
-Its parameters alone occupy about 94 MiB in FP32 or 47 MiB in BF16. The wide
+The G2U prediction head has **144,329,728 parameters (0.977% of BAGEL+method)**:
+input projection 3584->1024 (3,671,040), ten width-1024/head-16 Transformer blocks
+(125,962,240), final LayerNorm (2,048), and output projection 1024->14336 (14,694,400).
+Its parameters alone occupy about 551 MiB in FP32 or 275 MiB in BF16. The wide
 14336-channel output is not the Transformer's internal width. At a 980-square
 SigLIP grid, one FP32 G2U teacher tensor is about 268 MiB per image; activation
 memory can therefore matter even though the head's parameters are small.
@@ -321,31 +326,40 @@ Resource accounting for the native FP32 master weights/Adam/EMA configuration:
 
 | Component | Aggregate size |
 | --- | ---: |
-| FP32 model weights | 54.57 GiB |
-| FP32 trainable gradients | 54.45 GiB |
-| Two FP32 Adam moments | 108.91 GiB |
-| FP32 EMA weights | 54.57 GiB |
-| Static training tensors above | 272.51 GiB, about 34.06 GiB/GPU over eight shards |
-| One full resume checkpoint (no gradients) | 218.06 GiB |
-| One BF16 model-only export | 27.29 GiB |
+| FP32 model weights | 55.02 GiB |
+| FP32 trainable gradients | 54.90 GiB |
+| Two FP32 Adam moments | 109.80 GiB |
+| FP32 EMA weights | 55.02 GiB |
+| Static training tensors above | 274.74 GiB, about 34.34 GiB/GPU over eight shards |
+| One full resume checkpoint (no gradients) | 219.84 GiB |
+| One BF16 model-only export | 27.51 GiB |
 
 GPU figures exclude activations, mixed-precision copies, all-gather workspaces,
 CUDA/allocator overhead and the separate VAE. These are tensor-size calculations,
-not measured peak VRAM. Before FSDP wrapping, the current native entrypoint creates
-a full FP32 model plus `deepcopy(model)` for EMA **on every rank**. The two copies
-are about 109.15 GiB/rank, or 873.20 GiB for eight ranks on one host, before
-loading/runtime overhead. This is an initialization implementation cost, not a
-requirement for continuous 0.9-TiB CPU residency throughout training. Rank-zero
-materialization/meta initialization could reduce it without shrinking the model;
-this parameter-only change does not replace native initialization.
+not measured peak VRAM. The pretrained path now constructs model and EMA on meta.
+Rank zero maps the safetensors file and materializes GPU parameters one FSDP unit
+at a time; native FSDP synchronizes/shards them. Fixed sin/cos positions are
+regenerated for the configured grid, buffers are preserved/restored, and newly
+added heads use deterministic module-name/seed initialization. Matching model/EMA
+sources initialize EMA by copying local shards, avoiding another full weight read.
+On resume, different raw and EMA files are restored independently. The native
+component/from-scratch path is retained as a fallback.
+
+Four-A6000 initialization-only validation with the full 14.77B model and EMA
+measured peak process RSS of **28.09 GiB on rank zero and 1.39-1.41 GiB on the
+other ranks**, including mapped file pages. GPU peak allocated memory in that
+four-shard initialization check was about 35.81 GiB/card. This is not a full
+training or eight-H100 peak-memory measurement. The former roughly 0.9-TiB
+eight-rank CPU-replica estimate no longer describes this pretrained initialization.
+Data loading and full-state checkpoint saving still need host memory; rank zero
+gathers one approximately 55-GiB FP32 state at a time plus serialization buffers.
 
 Each checkpoint stores raw weights, EMA, and Adam moments, so it is much larger
-than inference weights. FSDP writes optimizer *shards*: the 108.91-GiB moment total
-is not duplicated eight times. Keeping one or two complete checkpoints requires
-about 218 or 436 GiB for those snapshots; retaining ten is what reaches 2.13 TiB.
-The native code does not automatically prune old checkpoints, and this change
-does not delete existing files or add retention scripts. Parameter accounting is
-recorded locally in `output/reciprocal/h100-recipe-review/model-size-accounting.json`.
+than inference weights. FSDP writes optimizer *shards*: the 109.80-GiB moment total
+is not duplicated eight times. Stable checkpoint storage is approximately 220 GiB;
+the old and new snapshots coexist while saving, temporarily requiring about
+440 GiB. Older complete snapshots are removed only after successful publication.
+Initialization evidence is in `output/reciprocal/stream-init-validation/full-model/initialization.json`.
 
 ## Checkpoints and inference
 
@@ -360,7 +374,18 @@ checkpoints/0000001/
   scheduler.pt
   data_status.pt
   reciprocal_config.json
+  checkpoint_complete.json
 ```
+
+Writes use a hidden `.STEP.incomplete-*` directory. After all ranks finish writing,
+files are flushed, a completion marker records their sizes, and the directory is
+atomically renamed to its numeric step name. Only then are older recognized
+complete snapshots under the same checkpoint directory removed. Numeric incomplete
+directories, hidden staging directories, symlinks and unrelated directories are
+not selected for auto-resume or pruned. A coordinated write failure retains the
+previous complete checkpoint and cleans its own staging directory. An abrupt
+process death can leave a hidden partial directory, which resume ignores.
+Keep separately archived evaluation checkpoints outside this managed directory.
 
 The directory is a zero-based optimizer-step ID: `0000001` resumes at index 2.
 `args.resume_from`, `auto_resume`, `resume_model_only` and `finetune_from_ema`
@@ -368,6 +393,10 @@ retain native meaning. Model-only loading can start a new optimizer run;
 full optimizer restore needs a compatible native shard layout. Data progress
 uses native per-rank/per-worker indices rather than replaying custom JSONL
 loaders. No extra exact-RNG/buffer-resume guarantee is introduced.
+The new 1024/16 predictor cannot directly resume a 384/12 predictor's weights or
+optimizer state. Use original BAGEL weights and a new run directory, or a matching
+1024/16 snapshot. Older SigLIP-space snapshots remain usable for inference with
+their saved predictor configuration.
 
 Inference uses the base model config/tokenizer/VAE plus the native checkpoint:
 
@@ -389,6 +418,19 @@ flow state has changed meaning. Native checkpoints record
 explicitly. Original BAGEL checkpoints remain valid initial weights.
 
 ## Verification
+
+The 2026-12-10 initialization/retention revision passed the 51-test suite and
+an added checkpoint-architecture compatibility test. The 1024/16 predictor ran
+a real CUDA forward/backward on a complete 70x70 SigLIP grid. Four-rank FULL_SHARD
+and 2x2 HYBRID_SHARD checks verified pretrained parameter/buffer values, identical
+initial EMA shards, independent raw/EMA restoration, optimizer/scheduler/data
+state restoration, latest-only retention and propagation of a simulated shard
+write failure while preserving the previous snapshot. The native training entrypoint
+also ran and resumed a small backbone with the 1024-wide/10-block predictor;
+after the next save only the newer complete checkpoint remained. Full 14.77B
+initialization/EMA sharding was verified separately on four A6000s; full-size
+Adam training with this larger predictor has not been run on eight H100s.
+Evidence is under `output/reciprocal/stream-init-validation/`.
 
 The 2026-12-09 SigLIP-space revision passed 46 tests, including independent
 encoder/connector gradient switches, pre-connector noise endpoints/velocity

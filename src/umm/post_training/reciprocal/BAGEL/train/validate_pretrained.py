@@ -27,6 +27,7 @@ from ...config import MethodConfig
 from ..data.dataset_base import DataConfig, PackedDataset, collate_wrapper
 from ..modeling.loading import build_model
 from .fsdp_utils import FSDPConfig, fsdp_wrapper, grad_checkpoint_check_fn
+from .initialization import CheckpointMaterializer
 
 
 def gradient_norms(model):
@@ -66,14 +67,11 @@ def main():
     method = MethodConfig(semantic_offset=args.semantic_offset,
                           freeze_generation_encoder=not args.train_generation_encoder,
                           freeze_generation_connector=not args.train_generation_connector)
-    raw, vae, tokenizer = build_model(args.model_path, method, materialize=rank == 0)
+    raw, vae, tokenizer = build_model(args.model_path, method, materialize=False)
     count = sum(p.numel() for p in raw.parameters())
-    if rank != 0:
-        # Empty CPU storage avoids four full FP32 host copies. The native wrapper
-        # broadcasts rank zero's pretrained parameters AND buffers before sharding.
-        raw.to_empty(device="cpu")
     config = FSDPConfig("HYBRID_SHARD", "BACKWARD_PRE", False, 1, world)
-    model = fsdp_wrapper(raw, config)
+    with CheckpointMaterializer(raw, Path(args.model_path) / 'ema.safetensors') as materializer:
+        model = fsdp_wrapper(raw, config, param_init_fn=materializer)
     apply_activation_checkpointing(model, check_fn=grad_checkpoint_check_fn,
         checkpoint_wrapper_fn=functools.partial(
             checkpoint_wrapper, checkpoint_impl=CheckpointImpl.NO_REENTRANT))

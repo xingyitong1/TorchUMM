@@ -57,6 +57,7 @@ train:
     results_dir: ${BAGEL_RUN_DIR}
     checkpoint_dir: ${BAGEL_RUN_DIR}/checkpoints
     log_every: 10
+    # Publish a complete new snapshot before removing older complete checkpoints.
     save_every: 10000
     wandb_project: bagel-reciprocal
     wandb_name: full-reuse-8h100
@@ -69,9 +70,9 @@ train:
     - 19
     - 26
     mask_ratio: 0.75
-    predictor_width: 384
+    predictor_width: 1024
     predictor_depth: 10
-    predictor_heads: 12
+    predictor_heads: 16
     semantic_space: siglip
     freeze_generation_encoder: true
     freeze_generation_connector: true

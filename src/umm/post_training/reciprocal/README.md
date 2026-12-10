@@ -33,6 +33,8 @@ detached, spatially resized to the student grid and normalized, then concatenate
 into 14336-channel targets. The student grid supplies dimensions only; it does
 not supply SigLIP feature values. These are backbone states at VAE-token positions,
 not intermediate convolutional activations inside the VAE encoder itself.
+The predictor uses width **1024**, **10** Transformer blocks and **16** heads
+(64 channels per head), with 144,329,728 parameters. Its output stays 14336-wide.
 
 U2G corrupts the **SigLIP output before the connector**. Its velocity target and
 sampling state live in SigLIP space (1152 channels in full BAGEL); the connector
@@ -105,6 +107,12 @@ tokens/VQA row and 6K-9K/joint T2I example, this budgets roughly 1.14-1.55
 equivalent VQA epochs for 2.5M rows. These are exposure estimates, not guaranteed
 unique-row coverage or measurements of the H100 dataset.
 There is no startup profiling, automatic step calculation or replacement loader.
+Pretrained initialization runs inside the same native entrypoint: models are
+built on meta, rank zero streams weights into each FSDP unit, and the native
+wrapper broadcasts/shards them. Matching model/EMA sources copy local shards;
+resuming different raw/EMA weights restores each separately. Full FP32 model
+replicas are not constructed on every CPU rank. Component/from-scratch workflows
+retain their original initialization path.
 
 Native registrations point to `$BAGEL_DATA_ROOT/unassigned/t2i` and
 `$BAGEL_DATA_ROOT/unassigned/vlm.jsonl`, matching the full reuse converter.
@@ -144,11 +152,26 @@ controlled by `args.ce_weight`, `args.mse_weight`, and `args.timestep_shift`.
 
 A checkpoint contains `model.safetensors`, `ema.safetensors`, optimizer shards,
 `scheduler.pt`, `data_status.pt`, plus `reciprocal_config.json` recording the
-added method configuration. Directory names retain native zero-based step IDs:
+added method configuration and a `checkpoint_complete.json` publication marker.
+Saves go to a hidden temporary directory, synchronize successful writes and
+atomically publish the numeric directory. Only then are older complete native
+checkpoints in the same checkpoint directory removed. **Only the newest complete
+checkpoint is retained**; writing the replacement temporarily requires room for
+both (about 440 GiB for the full model). Partial/symlink/unrecognized directories
+are not pruned or selected for auto-resume. A failed save preserves the previous
+complete snapshot. An abnormal process exit can leave a hidden incomplete folder;
+auto-resume ignores it. Copy checkpoints needed for long-term evaluation outside
+this managed directory before the next save.
+
+Directory names retain native zero-based step IDs:
 `0000001` is saved after the second optimizer update and resumes at step index 2.
 Resume optimizer/data progress with the native `resume_from`, `auto_resume`,
 `resume_model_only` and `finetune_from_ema` options. Full optimizer resume needs
 compatible native sharding; changing topology can use model-only fine-tuning.
+Changing the predictor from 384/12 to 1024/16 changes its parameter shapes.
+Start the new configuration from original BAGEL weights in a new run directory,
+or resume a matching 1024/16 checkpoint. Inference can still read older
+SigLIP-space checkpoints using the predictor settings saved in their metadata.
 Checkpoints explicitly record `method.semantic_space: siglip`. Older reciprocal
 checkpoints trained with noise after the connector (including the earlier DCP
 experiments) cannot resume this changed objective or use the new sampler. They

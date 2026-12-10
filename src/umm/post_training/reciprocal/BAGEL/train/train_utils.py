@@ -4,6 +4,8 @@
 import logging
 import os
 
+from .checkpoint_utils import complete_checkpoints
+
 
 def create_logger(logging_dir, rank, filename="log"):
     """
@@ -29,9 +31,7 @@ def create_logger(logging_dir, rank, filename="log"):
 def get_latest_ckpt(checkpoint_dir):
     if not os.path.isdir(checkpoint_dir):
         return None
-    step_dirs = [d for d in os.listdir(checkpoint_dir) if d.isdigit() and os.path.isdir(os.path.join(checkpoint_dir, d))]
-    if len(step_dirs) == 0:
+    step_dirs = complete_checkpoints(checkpoint_dir)
+    if not step_dirs:
         return None
-    step_dirs = sorted(step_dirs, key=lambda x: int(x))
-    latest_step_dir = os.path.join(checkpoint_dir, step_dirs[-1])
-    return latest_step_dir
+    return str(step_dirs[-1])

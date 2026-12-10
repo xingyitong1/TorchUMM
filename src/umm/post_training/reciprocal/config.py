@@ -36,9 +36,9 @@ class MethodConfig:
     # Explicit zero-based block-output indices, from RepFlow Appendix C.2.
     target_layers: tuple[int, ...] = (5, 12, 19, 26)
     mask_ratio: float = 0.75
-    predictor_width: int = 384
+    predictor_width: int = 1024
     predictor_depth: int = 10
-    predictor_heads: int = 12
+    predictor_heads: int = 16
     semantic_space: str = "siglip"
     freeze_generation_encoder: bool = True  # SigLIP only, in the U2G branch.
     freeze_generation_connector: bool = True  # VQA/G2U retain their gradients.
