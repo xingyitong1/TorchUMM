@@ -86,6 +86,47 @@ def test_method_is_implemented_in_native_bagel_class():
     assert Path(inspect.getfile(Bagel.forward)).resolve() == path.resolve()
 
 
+def test_g2u_teacher_is_paired_vae_backbone_states_not_siglip():
+    from torch.nn import functional as F
+    model, data = tiny_model(), native_batch()
+    # Other generation/VQA images remain in the same pack. Capture only the
+    # paired first VAE image, whose 2x2 grid differs from the 2x3 student grid.
+    data['reciprocal_pairs'] = [(0, 0)]
+    model.method.target_layers = (2, 0, 1)
+    decoder_outputs, capture_args = {}, {}
+    def record_layer(index):
+        def hook(module, inputs, output):
+            decoder_outputs[index] = output.detach().clone()
+        return hook
+    def record_capture(module, inputs, kwargs):
+        capture_args['indexes'] = kwargs['capture_token_indexes'].clone()
+        capture_args['layers'] = kwargs['capture_layer_indices']
+    hooks = [layer.register_forward_hook(record_layer(i))
+             for i, layer in enumerate(model.language_model.model.layers)]
+    hooks.append(model.language_model.register_forward_pre_hook(record_capture, with_kwargs=True))
+    try:
+        with torch.autocast('cuda', dtype=torch.bfloat16):
+            output = model(**data)
+    finally:
+        for hook in hooks:
+            hook.remove()
+    expected_indexes = data['packed_vae_token_indexes'][:4]
+    torch.testing.assert_close(capture_args['indexes'], expected_indexes, rtol=0, atol=0)
+    assert not torch.isin(capture_args['indexes'], data['packed_vit_token_indexes']).any()
+    assert capture_args['layers'] == (2, 0, 1)
+    expected = []
+    for layer in (2, 0, 1):
+        states = decoder_outputs[layer][expected_indexes].float()
+        spatial = states.T.reshape(1, model.hidden_size, 2, 2)
+        aligned = F.interpolate(spatial, size=(2, 3), mode='bilinear', align_corners=False)[0].flatten(1).T
+        expected.append(F.layer_norm(aligned, (model.hidden_size,)))
+    targets = output['teacher']['targets']
+    assert len(targets) == 1 and targets[0].shape == (6, 3 * model.hidden_size)
+    assert not targets[0].requires_grad
+    torch.testing.assert_close(targets[0], torch.cat(expected, dim=-1), rtol=0, atol=0)
+    assert output['semantic'].shape == (6, model.vit_hidden_size)
+
+
 def test_native_mixed_forward_and_branch_gradient_routing():
     model, data = tiny_model(), native_batch()
     seen = []

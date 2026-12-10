@@ -310,6 +310,8 @@ class Bagel(PreTrainedModel):
         for n in latent_sizes:
             latent_offsets.append(latent_offsets[-1] + n)
         semantic_indexes = [packed_vit_token_indexes[vit_offsets[i]:vit_offsets[i + 1]] for i, _ in pairs]
+        # G2U supervision comes from these VAE-token positions in the generation
+        # backbone, not semantic/SigLIP positions or VAE-encoder convolution layers.
         image_indexes = [packed_vae_token_indexes[latent_offsets[j]:latent_offsets[j + 1]] for _, j in pairs]
         packed_text_embedding = self.language_model.model.embed_tokens(packed_text_ids)
         packed_sequence = packed_text_embedding.new_zeros(size=(sequence_length, self.hidden_size))
@@ -372,6 +374,8 @@ class Bagel(PreTrainedModel):
 
         semantic_target = None
         if active:
+            # This is the U2G semantic-flow velocity target. It is separate from
+            # teacher_out['targets'], the multi-layer VAE-position G2U targets.
             # A call even on ranks without T2I pairs keeps FSDP module order aligned.
             semantic_time_embeds = self.semantic_time_embedder(semantic_times)
             semantic_targets = []

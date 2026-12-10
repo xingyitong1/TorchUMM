@@ -27,6 +27,13 @@ additional masked understanding forward uses stopped features from the paired
 T2I images for G2U. VQA stays in the main packed forward with complete images.
 Both backwards finish before the native optimizer and EMA update.
 
+**G2U's teacher is the generation backbone's VAE-token hidden states**, captured
+after blocks `[5, 12, 19, 26]` (zero-based). Each 3584-channel layer output is
+detached, spatially resized to the student grid and normalized, then concatenated
+into 14336-channel targets. The student grid supplies dimensions only; it does
+not supply SigLIP feature values. These are backbone states at VAE-token positions,
+not intermediate convolutional activations inside the VAE encoder itself.
+
 U2G corrupts the **SigLIP output before the connector**. Its velocity target and
 sampling state live in SigLIP space (1152 channels in full BAGEL); the connector
 projects the noisy tokens into the 3584-channel backbone. Time and position
@@ -46,16 +53,42 @@ forward. Native worker-sampled logit-normal times, timestep shift and linear
 flow corruption remain the default; the two streams share time and use
 independent Gaussian noise.
 
+`semantic_space: siglip` refers only to the U2G semantic flow state/velocity.
+It does not select G2U's teacher. The three targets have different sources:
+
+| Objective | Target | Full BAGEL channels |
+| --- | --- | --- |
+| G2U masked prediction | Concatenated generation-backbone VAE-token layer states | 14336 |
+| U2G semantic denoising | Semantic noise minus clean SigLIP features | 1152 |
+| VAE denoising | Latent noise minus clean patchified VAE latent | 64 |
+
 ## Launch
 
 From the TorchUMM root, in the BAGEL environment:
 
 ```bash
+export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 export BAGEL_MODEL_PATH=/path/to/BAGEL-7B-MoT
 export BAGEL_DATA_ROOT=/path/to/converted/bagel/full_reuse
 export BAGEL_RUN_DIR=/path/to/runs/reciprocal_full_8h100
 PYTHONPATH=src python -m umm.cli.main train --config configs/posttrain/bagel_reciprocal.yaml
 ```
+
+For **one server with eight GPUs**, keep `nnodes: 1`, `node_rank: 0`,
+`nproc_per_node: 8`, `master_addr: 127.0.0.1`, and the FSDP mesh at
+`num_replicate: 1`, `num_shard: 8`. No public/private server IP is needed.
+The rendezvous port (default 29508) must be unused. To change it:
+
+```bash
+PYTHONPATH=src python -m umm.cli.main train \
+  --config configs/posttrain/bagel_reciprocal.yaml \
+  --set train.torchrun.master_port=29509
+```
+
+This CLI already invokes torchrun; do not wrap it in another torchrun command.
+Rank/world-size environment variables are assigned by torchrun. No explicit
+`NCCL_SOCKET_IFNAME` or `GLOO_SOCKET_IFNAME` is required for this single-node
+recipe; retain NCCL's default topology/transport selection.
 
 The recipe now uses `train.args` for native BAGEL arguments and `train.method`
 for the added objectives. Old `train.training` / `train.data` overrides are

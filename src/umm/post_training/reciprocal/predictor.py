@@ -108,7 +108,10 @@ def visible_patch_indexes(length, mask_ratio, device):
 
 
 def resize_teacher(states, source_grid, target_grid):
-    """Align the same field of view across BAGEL's 16px VAE and 14px ViT grids."""
+    """Resize generator VAE-token states onto the student ViT spatial grid.
+
+    target_grid supplies spatial dimensions only, never SigLIP feature values.
+    """
     states = states.detach().float()
     if tuple(source_grid) != tuple(target_grid):
         h, w = source_grid

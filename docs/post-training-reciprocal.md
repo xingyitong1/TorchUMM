@@ -84,6 +84,20 @@ interpolation maps each stopped generator feature grid to the SigLIP grid;
 each layer's target is then channel-normalized and the layer targets concatenated.
 This explicit grid mapping is an adaptation needed for BAGEL's two encoders.
 
+The source of G2U supervision is specifically the **generation backbone at
+VAE-token positions**. `image_indexes` is sliced from `packed_vae_token_indexes`
+for the paired images and passed as `capture_token_indexes` into the decoder.
+SigLIP/semantic positions are excluded from this selection. Resizing the resulting
+features onto `vit_grids` changes spatial alignment, not their feature source.
+The default target width is `4 * 3584 = 14336`. These are not convolutional
+intermediate activations inside the VAE encoder.
+
+The separate 1152-dimensional `semantic_target = noise - SigLIP(image)` supervises
+the U2G semantic velocity head, and the 64-dimensional patchified VAE velocity
+target supervises image denoising. `method.semantic_space` controls the former
+flow state only; moving semantic corruption before the connector did not change
+the G2U teacher source.
+
 ### Predictor and noise schedule
 
 The default predictor follows [RepFlow, Appendix C.2](https://arxiv.org/html/2609.33217v1#A3.SS2):
@@ -246,6 +260,11 @@ refer to this repository's native training code, not every stage of the BAGEL pa
 
 H100-side values that cannot be established on this host:
 
+- For the confirmed single-server/eight-GPU layout, use `nnodes=1`,
+  `node_rank=0`, `nproc_per_node=8`, `master_addr=127.0.0.1`, and FSDP
+  `num_replicate=1, num_shard=8`. Only `master_port` needs an available port
+  (29508 by default); a server public/private IP is unnecessary. Torchrun assigns
+  ranks and world size, and NCCL can select its local transport/topology.
 - Set `BAGEL_MODEL_PATH`, `BAGEL_DATA_ROOT` and a new `BAGEL_RUN_DIR`.
 - Read `bagel_dataset_info.json`: set T2I `num_used_data` from its actual
   `num_files` (704 is only the 360K/512-row-shard estimate), rounded up to a
@@ -256,6 +275,9 @@ H100-side values that cannot be established on this host:
 - The conversion's absolute VQA image references must exist on that host;
   changing only `BAGEL_DATA_ROOT` does not relocate a separately mounted media
   pool. Keep the mount layout or reconvert with the converter's media-root option.
+- Confirm the VQA/T2I sampling weights together with `total_steps`. The preceding
+  60K-step exposure estimate assumes weights 3:1; changing to 1:1 allocates fewer
+  VQA exposures for the same step budget and requires a new coverage estimate.
 - Check available 80GB-class GPU memory, sufficient host RAM for native full
   model/EMA initialization, and output disk space. A full native FP32
   model+EMA+Adam checkpoint is about 220 GiB; 12 saves need roughly 2.6 TiB,
